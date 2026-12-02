@@ -1,0 +1,15 @@
+# Secrets & local runtime state
+.env
+.kv_state.json
+
+# Generated media & local fetch caches
+outputs/
+doc-fetch-resources/
+*.mp4
+*.mov
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store

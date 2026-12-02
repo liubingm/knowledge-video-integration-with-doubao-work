@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""
+火山方舟知识视频 API 多轮对话状态机 CLI（纯 Python 标准库，兼容 Python 3.9+）
+
+面向 Antigravity 与终端多轮协作设计：
+- start  : 创建会话、提交首条需求，并在等待窗口内轮询，退出时输出结构化 JSON
+- reply  : 向已有会话补充信息 / 确认风格 / 提交成片修改意见，并继续轮询
+- status : 查询已有会话最新进度或继续等待本轮完成（默认复用最近会话）
+- list   : 列出本地记录的会话历史
+
+所有命令的 stdout 均为严格 JSON，便于 Agent 精准识别状态：
+  status ∈ {"running", "waiting_user", "completed", "failed"}
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+RETRYABLE_CODES = {"RateLimitExceeded", "QueueFull", "QueuePaused"}
+SCRIPT_DIR = Path(__file__).resolve().parent
+STATE_FILE = SCRIPT_DIR / ".kv_state.json"
+# (wait_seconds, poll_interval_seconds) 按运行中连续轮次阶梯退避：2分钟 -> 5分钟 -> 10分钟
+ADAPTIVE_SCHEDULE: List[Tuple[int, int]] = [
+    (120, 10),
+    (300, 15),
+    (600, 20),
+]
+
+
+def resolve_adaptive_timing(
+    silent_polls: int,
+    wait_arg: str,
+    poll_interval_arg: int,
+) -> Tuple[int, int]:
+    idx = max(0, min(silent_polls, len(ADAPTIVE_SCHEDULE) - 1))
+    auto_wait, auto_interval = ADAPTIVE_SCHEDULE[idx]
+    if str(wait_arg).strip().lower() == "auto":
+        wait_seconds = auto_wait
+    else:
+        wait_seconds = max(0, int(wait_arg))
+    poll_interval = poll_interval_arg if poll_interval_arg > 0 else auto_interval
+    return wait_seconds, poll_interval
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_dotenv(env_path: Path) -> None:
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def truncate_utf8(text: str, max_bytes: int = 255) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
+
+
+def load_state() -> Dict[str, Any]:
+    if not STATE_FILE.is_file():
+        return {"latest_session_id": None, "sessions": {}}
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"latest_session_id": None, "sessions": {}}
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def get_session_record(state: Dict[str, Any], session_id: str, title: str = "") -> Dict[str, Any]:
+    sessions = state.setdefault("sessions", {})
+    if session_id not in sessions:
+        sessions[session_id] = {
+            "session_id": session_id,
+            "title": title,
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "seen_events": {},
+            "pending_internal_ids": [],
+            "downloaded_video_urls": {},
+            "downloaded_image_urls": {},
+            "silent_polls": 0,
+            "last_status": "unknown",
+        }
+    rec = sessions[session_id]
+    if title and not rec.get("title"):
+        rec["title"] = title
+    rec["updated_at"] = now_iso()
+    return rec
+
+
+class ArkKnowledgeVideoClient:
+    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL) -> None:
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        query: Optional[List[Tuple[str, str]]] = None,
+        max_retries: int = 5,
+    ) -> Tuple[Dict[str, Any], str]:
+        url = f"{self.base_url}{path}"
+        if query:
+            url = f"{url}?{urllib.parse.urlencode(query)}"
+
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+        backoff = 2.0
+        for attempt in range(1, max_retries + 1):
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    req_id = resp.headers.get("X-Request-Id", "")
+                    raw = resp.read().decode("utf-8")
+                    return (json.loads(raw) if raw else {}), req_id
+            except urllib.error.HTTPError as e:
+                req_id = e.headers.get("X-Request-Id", "")
+                raw = e.read().decode("utf-8", errors="replace")
+                err_code = ""
+                retry_after: Optional[float] = None
+                try:
+                    err_json = json.loads(raw)
+                    err_obj = err_json.get("error", {})
+                    err_code = err_obj.get("code", "")
+                    if "retry_after" in err_obj:
+                        retry_after = float(err_obj["retry_after"])
+                except Exception:
+                    pass
+
+                if e.headers.get("Retry-After") and retry_after is None:
+                    try:
+                        retry_after = float(e.headers["Retry-After"])
+                    except ValueError:
+                        pass
+
+                should_retry = (
+                    e.code in (429, 503)
+                    and (not err_code or err_code in RETRYABLE_CODES)
+                    and attempt < max_retries
+                )
+                if should_retry:
+                    wait_sec = retry_after if retry_after is not None else backoff
+                    time.sleep(wait_sec)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+
+                raise RuntimeError(
+                    f"HTTP {e.code} on {method} {path} (X-Request-Id={req_id}): {raw}"
+                ) from e
+            except urllib.error.URLError as e:
+                if attempt < max_retries and method == "GET":
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                raise RuntimeError(f"Network error on {method} {path}: {e}") from e
+
+        raise RuntimeError(f"Exceeded max retries on {method} {path}")
+
+    def create_session(self, title: str, vault_ids: Optional[List[str]] = None) -> Tuple[str, str]:
+        job_id = f"kv-{uuid.uuid4().hex[:12]}"
+        payload: Dict[str, Any] = {
+            "scene": "knowledge-video",
+            "title": truncate_utf8(title, 255),
+            "tags": [{"key": "client_job_id", "value": job_id}],
+        }
+        if vault_ids:
+            payload["vault_ids"] = vault_ids
+        data, req_id = self._request("POST", "/sessions", body=payload, max_retries=1)
+        return data["id"], req_id
+
+    def get_session(self, session_id: str) -> Dict[str, Any]:
+        data, _ = self._request("GET", f"/sessions/{session_id}")
+        return data
+
+    def submit_text_message(self, session_id: str, text: str) -> Tuple[str, str]:
+        event_id = f"evt-user-{uuid.uuid4().hex[:12]}"
+        payload = {
+            "events": [
+                {
+                    "id": event_id,
+                    "type": "user.message",
+                    "content": [{"type": "text", "text": text}],
+                }
+            ]
+        }
+        data, req_id = self._request("POST", f"/sessions/{session_id}/events", body=payload)
+        server_id = (data.get("data") or [{}])[0].get("id", event_id)
+        return server_id, req_id
+
+    def list_events(
+        self,
+        session_id: str,
+        page: Optional[str] = None,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        query: List[Tuple[str, str]] = [
+            ("types", "agent.message"),
+            ("types", "session.status_idle"),
+            ("order", "desc"),
+            ("limit", str(limit)),
+        ]
+        if page:
+            query.append(("page", page))
+        data, _ = self._request("GET", f"/sessions/{session_id}/events", query=query)
+        return data
+
+
+def extract_event_text(event: Dict[str, Any]) -> str:
+    content = event.get("content")
+    if not isinstance(content, list):
+        return ""
+    parts = [
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+    ]
+    return "\n".join(parts).strip()
+
+
+def extract_all_https_urls(text: str) -> List[str]:
+    md_links = re.findall(r"\[[^\]]*\]\((https://[^\s)]+)\)", text)
+    raw_links = re.findall(r"https://[^\s\"'<>`)\]]+", text)
+    seen: Set[str] = set()
+    result: List[str] = []
+    for raw in md_links + raw_links:
+        cleaned = raw.rstrip(".,;。，；")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
+def classify_urls(urls: List[str]) -> Tuple[List[str], List[str]]:
+    """区分视频下载链接与预览图链接。"""
+    videos: List[str] = []
+    images: List[str] = []
+    for url in urls:
+        path_part = urllib.parse.urlsplit(url).path.lower()
+        if any(path_part.endswith(ext) for ext in (".mp4", ".mov", ".webm", ".mkv")):
+            videos.append(url)
+        elif any(path_part.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            images.append(url)
+    return videos, images
+
+
+def download_file(url: str, output_path: Path) -> int:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, method="GET")
+    total_bytes = 0
+    with urllib.request.urlopen(req, timeout=120) as resp, output_path.open("wb") as f:
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+            total_bytes += len(chunk)
+    return total_bytes
+
+
+def poll_session(
+    client: ArkKnowledgeVideoClient,
+    state: Dict[str, Any],
+    session_id: str,
+    wait_arg: str,
+    poll_interval_arg: int,
+    output_override: Optional[str] = None,
+    no_download: bool = False,
+    expect_new_turn: bool = False,
+) -> Dict[str, Any]:
+    """
+    自适应轮询会话：
+    - 出现 retries_exhausted 或 failed/terminated -> status="failed"（立刻退出）
+    - 出现新的视频链接并完成下载 -> status="completed"（立刻退出）
+    - 会话变为 idle 且有新增回复（且无未替换的内部路径）-> status="waiting_user"（立刻退出）
+    - 运行中（即使收到普通进度消息）也不提前退出，等满窗口后汇总返回，并按 120s->300s->600s 阶梯退避
+    """
+    rec = get_session_record(state, session_id)
+    if expect_new_turn:
+        rec["silent_polls"] = 0
+    silent_polls = int(rec.get("silent_polls", 0))
+    wait_seconds, poll_interval = resolve_adaptive_timing(silent_polls, wait_arg, poll_interval_arg)
+
+    seen_events: Dict[str, Dict[str, str]] = rec.setdefault("seen_events", {})
+    pending_internal: Set[str] = set(rec.get("pending_internal_ids", []))
+    downloaded_videos: Dict[str, str] = rec.setdefault("downloaded_video_urls", {})
+    downloaded_images: Dict[str, str] = rec.setdefault("downloaded_image_urls", {})
+
+    new_messages: List[Dict[str, str]] = []
+    new_video_paths: List[str] = []
+    new_video_urls: List[str] = []
+    new_image_paths: List[str] = []
+    error_detail: Optional[str] = None
+    final_status = "running"
+
+    deadline = time.monotonic() + max(0, wait_seconds)
+    # 刚提交消息后，服务端状态可能短暂仍为 idle，给几秒过渡时间避免误判本轮已结束
+    turn_grace_deadline = time.monotonic() + (8.0 if expect_new_turn else 0.0)
+
+    while True:
+        collected: List[Dict[str, Any]] = []
+        page: Optional[str] = None
+        for _ in range(5):
+            res = client.list_events(session_id, page=page, limit=20)
+            batch = res.get("data") or []
+            collected.extend(batch)
+            next_page = res.get("next_page")
+            if not next_page or (
+                batch
+                and batch[-1].get("id") in seen_events
+                and batch[-1].get("id") not in pending_internal
+            ):
+                break
+            page = next_page
+
+        collected.sort(key=lambda e: e.get("processed_at") or "")
+
+        for ev in collected:
+            ev_id = ev.get("id", "")
+            ev_type = ev.get("type", "")
+            ts = ev.get("processed_at", "")
+
+            if ev_type == "session.status_idle":
+                stop_type = (ev.get("stop_reason") or {}).get("type")
+                if stop_type == "retries_exhausted" and ev_id not in seen_events:
+                    seen_events[ev_id] = {"type": ev_type, "processed_at": ts, "text": stop_type}
+                    error_detail = f"本轮执行失败 (stop_reason={stop_type}, event_id={ev_id})"
+                    final_status = "failed"
+                continue
+
+            if ev_type != "agent.message":
+                continue
+
+            text = extract_event_text(ev)
+            if not text:
+                continue
+
+            prev = seen_events.get(ev_id)
+            if prev is None or prev.get("text") != text:
+                seen_events[ev_id] = {"type": ev_type, "processed_at": ts, "text": text}
+                new_messages.append({"id": ev_id, "processed_at": ts, "text": text})
+
+            urls = extract_all_https_urls(text)
+            v_urls, i_urls = classify_urls(urls)
+
+            if v_urls:
+                pending_internal.discard(ev_id)
+                for vu in v_urls:
+                    if vu not in downloaded_videos:
+                        new_video_urls.append(vu)
+                        if not no_download:
+                            if output_override and len(new_video_paths) == 0:
+                                target = Path(output_override)
+                            else:
+                                idx = len(downloaded_videos) + 1
+                                target = SCRIPT_DIR / "outputs" / f"{session_id}_v{idx}.mp4"
+                            download_file(vu, target)
+                            downloaded_videos[vu] = str(target.resolve())
+                            new_video_paths.append(str(target.resolve()))
+                        else:
+                            downloaded_videos[vu] = ""
+            elif "/mnt/session/outputs/" in text:
+                pending_internal.add(ev_id)
+
+            if i_urls and not no_download:
+                for iu in i_urls:
+                    if iu not in downloaded_images:
+                        ext = Path(urllib.parse.urlsplit(iu).path).suffix.lower() or ".png"
+                        idx = len(downloaded_images) + 1
+                        img_target = SCRIPT_DIR / "outputs" / session_id / "previews" / f"preview_{idx}{ext}"
+                        try:
+                            download_file(iu, img_target)
+                            downloaded_images[iu] = str(img_target.resolve())
+                            new_image_paths.append(str(img_target.resolve()))
+                        except Exception:
+                            # 预览图下载失败不中断主流程
+                            pass
+
+        if final_status == "failed":
+            break
+
+        sess = client.get_session(session_id)
+        remote_status = sess.get("status", "")
+        if sess.get("title") and not rec.get("title"):
+            rec["title"] = sess["title"]
+
+        if remote_status in ("failed", "terminated"):
+            final_status = "failed"
+            error_detail = f"会话状态已变为 {remote_status}"
+            break
+
+        if new_video_urls and not pending_internal:
+            final_status = "completed"
+            break
+
+        if remote_status == "idle" and not pending_internal:
+            # 如果是刚发完消息还没切到 running，等待短暂宽限期
+            if expect_new_turn and not new_messages and time.monotonic() < turn_grace_deadline:
+                pass
+            elif seen_events:
+                final_status = "waiting_user"
+                break
+
+        if time.monotonic() >= deadline:
+            final_status = "running"
+            break
+
+        sleep_sec = min(poll_interval, max(0.5, deadline - time.monotonic()))
+        time.sleep(sleep_sec)
+
+    if final_status in ("waiting_user", "completed", "failed"):
+        next_silent = 0
+    elif wait_seconds > 0:
+        next_silent = min(silent_polls + 1, len(ADAPTIVE_SCHEDULE) - 1)
+    else:
+        next_silent = silent_polls
+
+    next_wait, next_interval = ADAPTIVE_SCHEDULE[next_silent]
+
+    rec["silent_polls"] = next_silent
+    rec["pending_internal_ids"] = sorted(pending_internal)
+    rec["last_status"] = final_status
+    rec["updated_at"] = now_iso()
+    state["latest_session_id"] = session_id
+    save_state(state)
+
+    return {
+        "ok": final_status != "failed",
+        "status": final_status,
+        "session_id": session_id,
+        "title": rec.get("title", ""),
+        "new_messages": new_messages,
+        "preview_images": new_image_paths,
+        "video_urls": new_video_urls,
+        "video_paths": new_video_paths,
+        "pending_internal_paths": bool(pending_internal),
+        "wait_used": wait_seconds,
+        "poll_interval_used": poll_interval,
+        "silent_polls": next_silent,
+        "next_wait": next_wait,
+        "next_poll_interval": next_interval,
+        "error": error_detail,
+    }
+
+
+def make_client() -> ArkKnowledgeVideoClient:
+    load_dotenv(SCRIPT_DIR / ".env")
+    api_key = os.environ.get("ARK_API_KEY", "").strip()
+    base_url = os.environ.get("ARK_BASE_URL", DEFAULT_BASE_URL).strip()
+    if not api_key:
+        raise RuntimeError("未找到 ARK_API_KEY，请在 knowledge-video/.env 或环境变量中配置。")
+    return ArkKnowledgeVideoClient(api_key=api_key, base_url=base_url)
+
+
+def resolve_session_id(state: Dict[str, Any], arg_sid: Optional[str]) -> str:
+    sid = arg_sid or state.get("latest_session_id")
+    if not sid:
+        raise RuntimeError("未指定 --session-id，且本地暂无历史会话记录。请先执行 start。")
+    return sid
+
+
+def emit_json(obj: Dict[str, Any]) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2), flush=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="火山方舟知识视频 API 多轮对话状态机 CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="创建新会话并提交首条制作需求")
+    p_start.add_argument("prompt", help="一句话制作需求")
+    p_start.add_argument("--title", help="会话标题（默认取需求前 40 字）")
+    p_start.add_argument("--vault-id", action="append", dest="vault_ids", help="关联的 Vault ID（可多次传入）")
+    p_start.add_argument("--wait", default="auto", help="等待秒数或 auto 自适应（默认 auto：120/300/600s）")
+    p_start.add_argument("--poll-interval", type=int, default=0, help="轮询间隔秒数（0 表示跟随自适应 10/15/20s）")
+    p_start.add_argument("-o", "--output", help="指定成片输出路径")
+    p_start.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
+
+    p_reply = sub.add_parser("reply", help="向已有会话回复确认、补充信息或视频修改意见")
+    p_reply.add_argument("message", help="回复给知识视频 Agent 的内容")
+    p_reply.add_argument("--session-id", help="会话 ID（省略则复用最近一次会话）")
+    p_reply.add_argument("--wait", default="auto", help="等待秒数或 auto 自适应（默认 auto：120/300/600s）")
+    p_reply.add_argument("--poll-interval", type=int, default=0, help="轮询间隔秒数（0 表示跟随自适应 10/15/20s）")
+    p_reply.add_argument("-o", "--output", help="指定新版成片输出路径")
+    p_reply.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
+
+    p_status = sub.add_parser("status", help="查询已有会话最新进度或继续等待本轮结束")
+    p_status.add_argument("--session-id", help="会话 ID（省略则复用最近一次会话）")
+    p_status.add_argument("--wait", default="auto", help="等待秒数或 auto 自适应（传 0 表示立即查一次，默认 auto：120/300/600s）")
+    p_status.add_argument("--poll-interval", type=int, default=0, help="轮询间隔秒数（0 表示跟随自适应 10/15/20s）")
+    p_status.add_argument("-o", "--output", help="指定成片输出路径")
+    p_status.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
+
+    sub.add_parser("list", help="列出本地保存的会话记录")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    state = load_state()
+
+    try:
+        if args.command == "list":
+            items = [
+                {
+                    "session_id": sid,
+                    "title": rec.get("title", ""),
+                    "last_status": rec.get("last_status", ""),
+                    "updated_at": rec.get("updated_at", ""),
+                    "videos": list(rec.get("downloaded_video_urls", {}).values()),
+                }
+                for sid, rec in state.get("sessions", {}).items()
+            ]
+            emit_json({"ok": True, "latest_session_id": state.get("latest_session_id"), "sessions": items})
+            return 0
+
+        client = make_client()
+
+        if args.command == "start":
+            title = args.title or args.prompt.strip()[:40]
+            sid, req_id = client.create_session(title=title, vault_ids=args.vault_ids)
+            get_session_record(state, sid, title=title)
+            evt_id, evt_req_id = client.submit_text_message(sid, args.prompt)
+            result = poll_session(
+                client=client,
+                state=state,
+                session_id=sid,
+                wait_arg=args.wait,
+                poll_interval_arg=args.poll_interval,
+                output_override=args.output,
+                no_download=args.no_download,
+                expect_new_turn=True,
+            )
+            result["create_request_id"] = req_id
+            result["submit_event_id"] = evt_id
+            result["submit_request_id"] = evt_req_id
+            emit_json(result)
+            return 0 if result["ok"] else 2
+
+        if args.command == "reply":
+            sid = resolve_session_id(state, args.session_id)
+            evt_id, evt_req_id = client.submit_text_message(sid, args.message)
+            result = poll_session(
+                client=client,
+                state=state,
+                session_id=sid,
+                wait_arg=args.wait,
+                poll_interval_arg=args.poll_interval,
+                output_override=args.output,
+                no_download=args.no_download,
+                expect_new_turn=True,
+            )
+            result["submit_event_id"] = evt_id
+            result["submit_request_id"] = evt_req_id
+            emit_json(result)
+            return 0 if result["ok"] else 2
+
+        if args.command == "status":
+            sid = resolve_session_id(state, args.session_id)
+            result = poll_session(
+                client=client,
+                state=state,
+                session_id=sid,
+                wait_arg=args.wait,
+                poll_interval_arg=args.poll_interval,
+                output_override=args.output,
+                no_download=args.no_download,
+                expect_new_turn=False,
+            )
+            emit_json(result)
+            return 0 if result["ok"] else 2
+
+    except Exception as exc:
+        emit_json({"ok": False, "status": "failed", "error": str(exc)})
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
