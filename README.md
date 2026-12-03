@@ -17,14 +17,17 @@
 
 ```text
 knowledge-video-integration-with-doubao-work/
-├── generate_video.py                         # 零依赖 Python 3.9+ 状态机 CLI（start / reply / status / list）
+├── generate_video.py                                    # 根目录兼容入口（转发至 Skill 内置脚本，100% 兼容原有命令）
 ├── .agents/
 │   └── skills/
-│       └── knowledge-video/
-│           └── SKILL.md                      # 豆包工作 / Codex / Antigravity 通用多轮协作 Skill
-├── .env.example                              # 环境变量模板（复制为 .env 后填入真实 API Key）
-├── .gitignore                                # 忽略 .env、.kv_state.json、outputs/ 等本地敏感与生成文件
-└── README.md                                 # 项目说明与安装使用指南
+│       └── knowledge-video/                             # 标准自包含 Agent Skill 目录（可直接整包复制到全局 skills 目录）
+│           ├── SKILL.md                                 # 豆包工作 / Codex / Antigravity 通用多轮协作协议
+│           ├── .env.example                             # 便携安装用环境变量模板
+│           └── scripts/
+│               └── generate_video.py                    # 零依赖 Python 3.9+ 状态机 CLI（check / start / reply / status / list）
+├── .env.example                                         # 仓库根目录环境变量模板（复制为 .env 后填入真实 API Key）
+├── .gitignore                                           # 忽略 .env、.kv_state*.json、outputs/ 等本地敏感与生成文件
+└── README.md                                            # 项目说明与安装使用指南
 ```
 
 运行时自动生成（已被 `.gitignore` 忽略，不会提交到仓库）：
@@ -99,21 +102,17 @@ BYTEPLUS_ARK_API_KEY=你的BytePlus_API_KEY
 BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3
 ```
 
-### 第二步：验证本地环境（可选）
+### 第二步：运行安装自检（推荐）
 
 ```bash
-python3 generate_video.py list
+# 自检火山方舟（校验 Key、3 个核心模型与 knowledge-video 白名单，自动清理测试会话）
+python3 generate_video.py check
+
+# 自检 BytePlus ModelArk（校验 Key、2 个核心模型与 knowledge-video 白名单）
+python3 generate_video.py check --provider byteplus
 ```
 
-正常会输出：
-
-```json
-{
-  "ok": true,
-  "latest_session_id": null,
-  "sessions": []
-}
-```
+返回 `"ok": true, "status": "ready"` 即表示环境就绪（即便跳过手动 `check`，首次执行 `start` 时也会自动触发一次自检门禁）。
 
 ### 第三步：接入你的 Code Agent（豆包工作 / Codex / Antigravity）
 
@@ -160,6 +159,19 @@ python3 generate_video.py list --provider byteplus
 ---
 
 ## 版本记录
+
+### v0.3.0（标准自包含 Skill 结构 + `check` 环境自检与 `start` 首次门禁）
+
+**版本更新说明**：
+- **标准便携 Agent Skill 目录结构**：将核心脚本收敛至 `.agents/skills/knowledge-video/scripts/generate_video.py`，并在 Skill 目录内附带 `.env.example`；仓库根目录保留 `generate_video.py` 兼容入口（自动转发，100% 兼容原有命令行与整仓工作区用法）。现在将 `.agents/skills/knowledge-video/` 整体复制到豆包工作 / Codex / Antigravity 的全局 skills 目录即可开箱即用，不再丢脚本、无需手工改路径。
+- **新增 `check` 环境自检子命令**：
+  - 自动校验对应 provider 的 API Key 非占位符、网络与鉴权可用；
+  - 自动调用 `GET /models` 检查核心配套模型是否已开通：
+    - `volcengine`：`deepseek-v4-1-flash-261017`、`doubao-seedream-5-0-pro-260628`、`doubao-seedance-2-5-260628`
+    - `byteplus`：`dola-seedream-5-0-pro-260628`、`dreamina-seedance-2-5-260628`
+  - 语音/配乐资源（`seed-tts-2.0`、`seed-audio-1.0`）不出现在 `/models` 目录中，统一标注为 `manual_confirm` 提示而不误拦截；
+  - 自动调用 `POST /sessions`（`scene="knowledge-video"`）校验场景开白权限，并立即 `DELETE` 清理测试会话。
+- **`start` 首次运行自动门禁**：自检通过后在 `.kv_state*.json` 记录当前 API Key 指纹（SHA256 前 8 位，不存明文）；每次换新环境或更换 Key 后首次执行 `start` 时自动先跑 `check`，不通过直接报错拦截（已验过的环境零额外耗时，支持 `--force-check` / `--skip-check`）。
 
 ### v0.2.0（支持火山方舟 / BytePlus ModelArk 多 Provider 切换）
 
