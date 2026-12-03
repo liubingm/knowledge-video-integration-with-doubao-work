@@ -28,9 +28,9 @@ knowledge-video-integration-with-doubao-work/
 ```
 
 运行时自动生成（已被 `.gitignore` 忽略，不会提交到仓库）：
-- `.env`：存放你本人的 `ARK_API_KEY` 与 `ARK_BASE_URL`
-- `.kv_state.json`：本地会话状态缓存（记录 `latest_session_id`、已展示事件去重、自适应退避档位、已下载视频与预览图映射）
-- `outputs/`：自动下载的风格预览图（`outputs/<session_id>/previews/`）与多版本成片（`outputs/<session_id>_v1.mp4`、`_v2.mp4`…）
+- `.env`：存放 `KV_PROVIDER`、火山方舟（`ARK_API_KEY` / `ARK_BASE_URL`）与 BytePlus（`BYTEPLUS_ARK_API_KEY` / `BYTEPLUS_ARK_BASE_URL`）配置
+- `.kv_state.json` / `.kv_state.byteplus.json`：按服务商隔离的本地会话状态缓存（记录 `latest_session_id`、已展示事件去重、自适应退避档位、已下载视频与预览图映射）
+- `outputs/`（火山方舟）与 `outputs/byteplus/`（BytePlus）：自动下载的风格预览图与多版本成片（`<session_id>_v1.mp4`、`_v2.mp4`…）
 
 ---
 
@@ -51,6 +51,13 @@ knowledge-video-integration-with-doubao-work/
 4. **生成方舟 API Key**
    - 在火山方舟控制台创建具有对应权限的 API Key（仅限本地/服务端 `.env` 使用，切勿写入代码、前端或公开日志）。
    - 官方参考文档：[使用知识视频 API 生成讲解视频](https://docs.volcengine.com/docs/ark/knowledge-video-api-guide?lang=zh)
+
+### 使用海外版 BytePlus ModelArk（可选）
+
+本项目同样原生支持 BytePlus ModelArk 知识视频 API，只需：
+1. 在 BytePlus ModelArk 控制台开通 Managed Agents（`knowledge-video` 场景开白）及项目对应的预置模型（`dola-seedream-5-0-pro-260628`、`dreamina-seedance-2-5-260628`、`seed-tts-2.0`、`seed-audio-1.0`）。
+2. 在 `.env` 中配置 `BYTEPLUS_ARK_API_KEY` 与 `BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3`。
+3. 调用 CLI 时附加 `--provider byteplus`（或将 `.env` 中 `KV_PROVIDER` 设为 `byteplus`）。
 
 ---
 
@@ -77,11 +84,19 @@ cd knowledge-video-integration-with-doubao-work
 cp .env.example .env
 ```
 
-编辑 `.env`，填入你的真实方舟 API Key：
+编辑 `.env`，填入你的真实 API Key：
 
 ```dotenv
+# 默认服务商：volcengine | byteplus
+KV_PROVIDER=volcengine
+
+# 火山方舟（国内）
 ARK_API_KEY=你的方舟API_KEY
 ARK_BASE_URL=https://ark.cn-beijing.volces.com/api/v3
+
+# BytePlus ModelArk（海外，可选）
+BYTEPLUS_ARK_API_KEY=你的BytePlus_API_KEY
+BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3
 ```
 
 ### 第二步：验证本地环境（可选）
@@ -118,17 +133,20 @@ python3 generate_video.py list
 ### 第四步：也可以直接在终端手动使用 CLI
 
 ```bash
-# 1. 发起新视频制作
+# 1. 发起新视频制作（默认走火山方舟；加 --provider byteplus 切换为 BytePlus）
 python3 generate_video.py start "做一条约 60 秒的中文科普视频，用生活中的例子讲清楚什么是缓存。"
+python3 generate_video.py start "Make a 60-second English explainer about how caching works." --provider byteplus
 
 # 2. 查看进度（默认自适应等待；加 --wait 0 表示立即查一次当前快照）
 python3 generate_video.py status --wait 0
+python3 generate_video.py status --provider byteplus --wait 0
 
 # 3. 回复风格选择、补充说明或成片修改意见（自动复用最近会话，也可用 --session-id 指定）
 python3 generate_video.py reply "选择 B 风格，旁白节奏稍微轻快一点。"
 
 # 4. 查看本地会话历史与已下载成片
 python3 generate_video.py list
+python3 generate_video.py list --provider byteplus
 ```
 
 ---
@@ -138,3 +156,42 @@ python3 generate_video.py list
 - **提示 `ARK_API_KEY` 缺失**：确认项目根目录下已创建 `.env` 且变量名拼写正确。
 - **提示 401 / 403 鉴权或权限错误**：核对 API Key 是否有效、账号是否已完成 `knowledge-video` 开白以及 5 个配套模型是否全部开通。
 - **单轮耗时较长**：实测 6 套真实风格预览耗时约 15–26 分钟，正式成片渲染约 20–60 分钟；脚本已默认启用 `120s/10s → 300s/15s → 600s/20s` 自适应退避，不会中断云端任务，也不会刷屏。
+
+---
+
+## 版本记录
+
+### v0.2.0（支持火山方舟 / BytePlus ModelArk 多 Provider 切换）
+
+**版本更新说明**：
+- 新增多服务商路由机制：同一套 `generate_video.py` 与 `SKILL.md` 同时支持国内 **火山方舟（`volcengine`）** 与海外 **BytePlus ModelArk（`byteplus`）** 知识视频 API，100% 向后兼容原有火山方舟配置与历史会话。
+- 按服务商自动隔离本地状态与输出目录：
+  - `volcengine`（默认）：状态文件 `.kv_state.json`，成片与预览图存于 `outputs/`。
+  - `byteplus`：状态文件 `.kv_state.byteplus.json`，成片与预览图存于 `outputs/byteplus/`。
+- 所有 CLI 输出 JSON 新增 `"provider"` 字段，便于 Agent 多轮协作时准确接力。
+- `.env.example` 与 `.gitignore` 同步支持 `KV_PROVIDER`、`BYTEPLUS_ARK_API_KEY`、`BYTEPLUS_ARK_BASE_URL` 及 `.kv_state*.json` 忽略规则。
+
+**`provider` 用法速查**：
+
+| 服务商 | `--provider` 参数 | 读取的环境变量 | 默认 Base URL | 状态文件 / 输出目录 |
+|---|---|---|---|---|
+| 火山方舟（默认） | `volcengine` | `ARK_API_KEY` / `ARK_BASE_URL` | `https://ark.cn-beijing.volces.com/api/v3` | `.kv_state.json` / `outputs/` |
+| BytePlus ModelArk | `byteplus` | `BYTEPLUS_ARK_API_KEY` / `BYTEPLUS_ARK_BASE_URL` | `https://ark.ap-southeast.bytepluses.com/api/v3` | `.kv_state.byteplus.json` / `outputs/byteplus/` |
+
+切换方式（CLI 参数优先于 `.env` 默认值）：
+```bash
+# 方式 1：通过命令行 --provider 参数指定（放在子命令前后均可）
+python3 generate_video.py start "Make a 60-second English explainer about how caching works." --provider byteplus
+python3 generate_video.py --provider byteplus status --wait 0
+python3 generate_video.py reply "Choose style B." --provider byteplus
+python3 generate_video.py list --provider byteplus
+
+# 方式 2：在 .env 中设置默认服务商（不传 --provider 时生效）
+KV_PROVIDER=byteplus
+```
+
+在 Code Agent 对话框中使用时，直接说明「用 BytePlus 生成一份 xxx 介绍视频」即可自动路由到 `--provider byteplus`。
+
+### v0.1.0（初始版本）
+
+- 发布零依赖 Python 3.9+ 状态机 CLI（`generate_video.py`）与通用多轮协作 Skill（`.agents/skills/knowledge-video/SKILL.md`），打通火山方舟知识视频 API 端到端闭环。

@@ -1,19 +1,22 @@
 ---
 name: knowledge-video
 description: >-
-  通过火山方舟知识视频 API 多轮对话生成和迭代讲解视频。当用户要求"生成一份 xxx 的介绍视频 / 制作科普或讲解视频 /
-  调用知识视频 Agent"，或在视频制作过程中回复风格选择、补充说明、视频修改意见时激活。
+  通过火山方舟（Volcengine）或海外版 BytePlus ModelArk 知识视频 API 多轮对话生成和迭代讲解视频。当用户要求"生成一份 xxx 的介绍视频 / 制作科普或讲解视频 /
+  调用知识视频 Agent / 用 BytePlus 生成视频"，或在视频制作过程中回复风格选择、补充说明、视频修改意见时激活。
 ---
 
 # 知识视频多轮对话工作流
 
-本 Skill 让当前 Code Agent（如豆包工作、Codex、Antigravity 等）作为用户与火山方舟知识视频 Agent 之间的实时协作代理，通过零依赖 CLI 脚本 `generate_video.py` 完成**发起 → 进度播报 → 交互确认 → 下载成片 → 反馈迭代**全流程。
+本 Skill 让当前 Code Agent（如豆包工作、Codex、Antigravity 等）作为用户与知识视频 Agent（支持火山方舟 `volcengine` 与 BytePlus ModelArk `byteplus`）之间的实时协作代理，通过零依赖 CLI 脚本 `generate_video.py` 完成**发起 → 进度播报 → 交互确认 → 下载成片 → 反馈迭代**全流程。
 
 ## 运行约定
 
-- 脚本路径：项目根目录的 `generate_video.py`（依赖同目录 `.env` 中的 `ARK_API_KEY`）。
-- 脚本需访问公网火山方舟接口（`https://ark.cn-beijing.volces.com/api/v3`）；若当前运行环境默认禁网，请允许该命令访问网络。
-- **所有命令的 stdout 均为严格 JSON**，核心状态字段为 `status`：
+- 脚本路径：项目根目录的 `generate_video.py`（依赖同目录 `.env` 中的 `ARK_API_KEY` 或 `BYTEPLUS_ARK_API_KEY`）。
+- **服务商选择（`--provider`）**：
+  - 默认 `volcengine`（或跟随 `.env` 中的 `KV_PROVIDER`），访问 `https://ark.cn-beijing.volces.com/api/v3`，状态与成片存于 `.kv_state.json`、`outputs/`。
+  - 当用户明确要求使用 BytePlus / 海外版时，在所有命令（`start` / `status` / `reply` / `list`）上传递 `--provider byteplus`，访问 `https://ark.ap-southeast.bytepluses.com/api/v3`，状态与成片自动隔离到 `.kv_state.byteplus.json`、`outputs/byteplus/`。
+- 脚本需访问公网接口；若当前运行环境默认禁网，请允许该命令访问网络。
+- **所有命令的 stdout 均为严格 JSON**，核心字段为 `provider` 与 `status`：
   - `running`：服务端仍在执行（本轮等待窗口内未结束）
   - `waiting_user`：服务端已进入 `idle`，需要用户确认风格/方案或补充信息
   - `completed`：已产出新版 MP4 并自动下载到本地 `video_paths`

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-火山方舟知识视频 API 多轮对话状态机 CLI（纯 Python 标准库，兼容 Python 3.9+）
+知识视频 API 多轮对话状态机 CLI（支持火山方舟 Volcengine 与海外版 BytePlus ModelArk）
+纯 Python 标准库，兼容 Python 3.9+
 
 面向 Antigravity 与终端多轮协作设计：
 - start  : 创建会话、提交首条需求，并在等待窗口内轮询，退出时输出结构化 JSON
@@ -29,10 +30,28 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
-DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+DEFAULT_PROVIDER = "volcengine"
+PROVIDERS: Dict[str, Dict[str, str]] = {
+    "volcengine": {
+        "label": "火山方舟",
+        "api_key_env": "ARK_API_KEY",
+        "base_url_env": "ARK_BASE_URL",
+        "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "state_file": ".kv_state.json",
+        "output_subdir": "",
+    },
+    "byteplus": {
+        "label": "BytePlus ModelArk",
+        "api_key_env": "BYTEPLUS_ARK_API_KEY",
+        "base_url_env": "BYTEPLUS_ARK_BASE_URL",
+        "default_base_url": "https://ark.ap-southeast.bytepluses.com/api/v3",
+        "state_file": ".kv_state.byteplus.json",
+        "output_subdir": "byteplus",
+    },
+}
+DEFAULT_BASE_URL = PROVIDERS[DEFAULT_PROVIDER]["default_base_url"]
 RETRYABLE_CODES = {"RateLimitExceeded", "QueueFull", "QueuePaused"}
 SCRIPT_DIR = Path(__file__).resolve().parent
-STATE_FILE = SCRIPT_DIR / ".kv_state.json"
 # (wait_seconds, poll_interval_seconds) 按运行中连续轮次阶梯退避：2分钟 -> 5分钟 -> 10分钟
 ADAPTIVE_SCHEDULE: List[Tuple[int, int]] = [
     (120, 10),
@@ -81,17 +100,35 @@ def truncate_utf8(text: str, max_bytes: int = 255) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore").strip()
 
 
-def load_state() -> Dict[str, Any]:
-    if not STATE_FILE.is_file():
+def resolve_provider(arg_provider: Optional[str]) -> str:
+    load_dotenv(SCRIPT_DIR / ".env")
+    raw = (arg_provider or os.environ.get("KV_PROVIDER") or DEFAULT_PROVIDER).strip().lower()
+    if raw not in PROVIDERS:
+        valid = ", ".join(sorted(PROVIDERS.keys()))
+        raise RuntimeError(f"不支持的 provider: {raw!r}，可选值：{valid}")
+    return raw
+
+
+def get_state_file(provider: str) -> Path:
+    return SCRIPT_DIR / PROVIDERS[provider]["state_file"]
+
+
+def get_output_dir(provider: str) -> Path:
+    subdir = PROVIDERS[provider]["output_subdir"]
+    return SCRIPT_DIR / "outputs" / subdir if subdir else SCRIPT_DIR / "outputs"
+
+
+def load_state(state_file: Path) -> Dict[str, Any]:
+    if not state_file.is_file():
         return {"latest_session_id": None, "sessions": {}}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return json.loads(state_file.read_text(encoding="utf-8"))
     except Exception:
         return {"latest_session_id": None, "sessions": {}}
 
 
-def save_state(state: Dict[str, Any]) -> None:
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+def save_state(state_file: Path, state: Dict[str, Any]) -> None:
+    state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def get_session_record(state: Dict[str, Any], session_id: str, title: str = "") -> Dict[str, Any]:
@@ -294,6 +331,9 @@ def download_file(url: str, output_path: Path) -> int:
 def poll_session(
     client: ArkKnowledgeVideoClient,
     state: Dict[str, Any],
+    state_file: Path,
+    output_dir: Path,
+    provider: str,
     session_id: str,
     wait_arg: str,
     poll_interval_arg: int,
@@ -386,7 +426,7 @@ def poll_session(
                                 target = Path(output_override)
                             else:
                                 idx = len(downloaded_videos) + 1
-                                target = SCRIPT_DIR / "outputs" / f"{session_id}_v{idx}.mp4"
+                                target = output_dir / f"{session_id}_v{idx}.mp4"
                             download_file(vu, target)
                             downloaded_videos[vu] = str(target.resolve())
                             new_video_paths.append(str(target.resolve()))
@@ -400,7 +440,7 @@ def poll_session(
                     if iu not in downloaded_images:
                         ext = Path(urllib.parse.urlsplit(iu).path).suffix.lower() or ".png"
                         idx = len(downloaded_images) + 1
-                        img_target = SCRIPT_DIR / "outputs" / session_id / "previews" / f"preview_{idx}{ext}"
+                        img_target = output_dir / session_id / "previews" / f"preview_{idx}{ext}"
                         try:
                             download_file(iu, img_target)
                             downloaded_images[iu] = str(img_target.resolve())
@@ -455,10 +495,11 @@ def poll_session(
     rec["last_status"] = final_status
     rec["updated_at"] = now_iso()
     state["latest_session_id"] = session_id
-    save_state(state)
+    save_state(state_file, state)
 
     return {
         "ok": final_status != "failed",
+        "provider": provider,
         "status": final_status,
         "session_id": session_id,
         "title": rec.get("title", ""),
@@ -476,12 +517,17 @@ def poll_session(
     }
 
 
-def make_client() -> ArkKnowledgeVideoClient:
+def make_client(provider: str) -> ArkKnowledgeVideoClient:
     load_dotenv(SCRIPT_DIR / ".env")
-    api_key = os.environ.get("ARK_API_KEY", "").strip()
-    base_url = os.environ.get("ARK_BASE_URL", DEFAULT_BASE_URL).strip()
+    cfg = PROVIDERS[provider]
+    api_key_env = cfg["api_key_env"]
+    base_url_env = cfg["base_url_env"]
+    api_key = os.environ.get(api_key_env, "").strip()
+    base_url = os.environ.get(base_url_env, cfg["default_base_url"]).strip() or cfg["default_base_url"]
     if not api_key:
-        raise RuntimeError("未找到 ARK_API_KEY，请在 knowledge-video/.env 或环境变量中配置。")
+        raise RuntimeError(
+            f"未找到 {api_key_env}（provider={provider}），请在 {SCRIPT_DIR / '.env'} 或环境变量中配置。"
+        )
     return ArkKnowledgeVideoClient(api_key=api_key, base_url=base_url)
 
 
@@ -496,11 +542,23 @@ def emit_json(obj: Dict[str, Any]) -> None:
     print(json.dumps(obj, ensure_ascii=False, indent=2), flush=True)
 
 
+def add_provider_arg(p: argparse.ArgumentParser, is_subcommand: bool = False) -> None:
+    kwargs: Dict[str, Any] = {
+        "choices": sorted(PROVIDERS.keys()),
+        "help": "服务商：volcengine（默认，火山方舟）或 byteplus（BytePlus ModelArk），也可用 KV_PROVIDER 环境变量指定",
+    }
+    if is_subcommand:
+        kwargs["default"] = argparse.SUPPRESS
+    p.add_argument("--provider", **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="火山方舟知识视频 API 多轮对话状态机 CLI")
+    parser = argparse.ArgumentParser(description="知识视频 API 多轮对话状态机 CLI（支持 volcengine / byteplus）")
+    add_provider_arg(parser, is_subcommand=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_start = sub.add_parser("start", help="创建新会话并提交首条制作需求")
+    add_provider_arg(p_start, is_subcommand=True)
     p_start.add_argument("prompt", help="一句话制作需求")
     p_start.add_argument("--title", help="会话标题（默认取需求前 40 字）")
     p_start.add_argument("--vault-id", action="append", dest="vault_ids", help="关联的 Vault ID（可多次传入）")
@@ -510,6 +568,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
 
     p_reply = sub.add_parser("reply", help="向已有会话回复确认、补充信息或视频修改意见")
+    add_provider_arg(p_reply, is_subcommand=True)
     p_reply.add_argument("message", help="回复给知识视频 Agent 的内容")
     p_reply.add_argument("--session-id", help="会话 ID（省略则复用最近一次会话）")
     p_reply.add_argument("--wait", default="auto", help="等待秒数或 auto 自适应（默认 auto：120/300/600s）")
@@ -518,22 +577,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
 
     p_status = sub.add_parser("status", help="查询已有会话最新进度或继续等待本轮结束")
+    add_provider_arg(p_status, is_subcommand=True)
     p_status.add_argument("--session-id", help="会话 ID（省略则复用最近一次会话）")
     p_status.add_argument("--wait", default="auto", help="等待秒数或 auto 自适应（传 0 表示立即查一次，默认 auto：120/300/600s）")
     p_status.add_argument("--poll-interval", type=int, default=0, help="轮询间隔秒数（0 表示跟随自适应 10/15/20s）")
     p_status.add_argument("-o", "--output", help="指定成片输出路径")
     p_status.add_argument("--no-download", action="store_true", help="仅返回链接不自动下载")
 
-    sub.add_parser("list", help="列出本地保存的会话记录")
+    p_list = sub.add_parser("list", help="列出本地保存的会话记录")
+    add_provider_arg(p_list, is_subcommand=True)
     return parser
 
 
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    state = load_state()
+    provider = DEFAULT_PROVIDER
 
     try:
+        provider = resolve_provider(getattr(args, "provider", None))
+        state_file = get_state_file(provider)
+        output_dir = get_output_dir(provider)
+        state = load_state(state_file)
+
         if args.command == "list":
             items = [
                 {
@@ -545,10 +611,17 @@ def main() -> int:
                 }
                 for sid, rec in state.get("sessions", {}).items()
             ]
-            emit_json({"ok": True, "latest_session_id": state.get("latest_session_id"), "sessions": items})
+            emit_json(
+                {
+                    "ok": True,
+                    "provider": provider,
+                    "latest_session_id": state.get("latest_session_id"),
+                    "sessions": items,
+                }
+            )
             return 0
 
-        client = make_client()
+        client = make_client(provider)
 
         if args.command == "start":
             title = args.title or args.prompt.strip()[:40]
@@ -558,6 +631,9 @@ def main() -> int:
             result = poll_session(
                 client=client,
                 state=state,
+                state_file=state_file,
+                output_dir=output_dir,
+                provider=provider,
                 session_id=sid,
                 wait_arg=args.wait,
                 poll_interval_arg=args.poll_interval,
@@ -577,6 +653,9 @@ def main() -> int:
             result = poll_session(
                 client=client,
                 state=state,
+                state_file=state_file,
+                output_dir=output_dir,
+                provider=provider,
                 session_id=sid,
                 wait_arg=args.wait,
                 poll_interval_arg=args.poll_interval,
@@ -594,6 +673,9 @@ def main() -> int:
             result = poll_session(
                 client=client,
                 state=state,
+                state_file=state_file,
+                output_dir=output_dir,
+                provider=provider,
                 session_id=sid,
                 wait_arg=args.wait,
                 poll_interval_arg=args.poll_interval,
@@ -605,7 +687,7 @@ def main() -> int:
             return 0 if result["ok"] else 2
 
     except Exception as exc:
-        emit_json({"ok": False, "status": "failed", "error": str(exc)})
+        emit_json({"ok": False, "provider": provider, "status": "failed", "error": str(exc)})
         return 1
 
     return 0

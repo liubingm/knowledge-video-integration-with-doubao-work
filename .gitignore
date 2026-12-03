@@ -1,6 +1,6 @@
 # Secrets & local runtime state
 .env
-.kv_state.json
+.kv_state*.json
 
 # Generated media & local fetch caches
 outputs/
