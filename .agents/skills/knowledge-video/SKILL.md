@@ -45,11 +45,26 @@ python3 scripts/generate_video.py check --provider byteplus
 - **自动兜底**：即使未手动跑 `check`，每次新环境或更换 Key 后首次执行 `start` 时，脚本也会自动触发一次 `check` 门禁，不通过则立刻报错退出，避免盲等 15 分钟。
 - 若 `check` 失败，直接向用户展示 `checks` 中缺失的模型 ID 或权限错误并引导去控制台开通，不要继续 `start`。
 
-### 1. 发起新视频
-收到用户的一句话需求（如「生成一份 TPU 是什么的介绍」）或飞书文档上下文后，运行（默认启用自适应等待窗口，无需手传 `--wait`）：
+### 1. 发起新视频（支持附带本地 PDF / 图片 / 视频材料）
+收到用户的一句话需求（如「生成一份 TPU 是什么的介绍」）、本地 PDF/图片/视频文件或飞书文档上下文后，运行（默认启用自适应等待窗口，无需手传 `--wait`）：
 ```bash
+# 纯文本需求
 python3 scripts/generate_video.py start "<用户的完整需求>"
+
+# 附带本地 PDF、图片或参考视频（可多次传 --file，脚本自动经 Files API 上传取得 download_url）
+python3 scripts/generate_video.py start "<需求说明：写清各附件用途与事实要求>" \
+  --file "/abs/path/facts.pdf" \
+  --file "/abs/path/ref_scene1.png" \
+  --doc-title "事实材料" --doc-context "作为讲解内容依据"
+
+# 附带已有公网 HTTPS 文件直链（加 --import-urls 可先经 Files API 转存）
+python3 scripts/generate_video.py start "<需求说明>" --url "https://example.com/facts.pdf"
 ```
+**材料格式约定**：
+- 支持 **PDF**（`document`）、**图片**（JPG/JPEG/PNG/GIF/WEBP/BMP/TIFF/ICO/ICNS/SGI/JP2/HEIC/HEIF）、**视频**（MP4/AVI/MOV，可用 `--video-fps 0.2~5` 指定抽帧率），单条消息最多 19 个附件（总计 ≤ 20 内容块）。
+- **Word / PPT 不支持直接上传**：若用户提供 `.docx` / `.pptx`，提醒（或先协助）导出为 PDF 再用 `--file` 提交；纯文本（`.txt` / `.md`）正文直接写入需求文本即可。
+- 传入参考图/参考视频时，务必在需求文本里写明其用途（例如「作为开场画面风格参考」「保留 PDF 中的关键数据与结论」）。
+- 如需单独预上传或查文件状态，可用 `python3 scripts/generate_video.py upload <本地路径 | --url ... | --file-id ...>`。
 记住返回的 `session_id`（脚本也会自动保存在 `.kv_state*.json` 的 `latest_session_id` 中）。
 
 ### 2. 按 `status` 状态机处理返回结果
@@ -74,10 +89,12 @@ python3 scripts/generate_video.py start "<用户的完整需求>"
 - **`status == "failed"`**：
   - 如实报告 `error` 信息及 `request_id`，不要无限重试。
 
-### 3. 接收用户反馈并继续执行（风格选择 / 补充信息 / 成片修改）
-当用户回复了选择、补充说明，或看完视频后提出修改意见时，向**同一个 `session_id`** 发送回复：
+### 3. 接收用户反馈并继续执行（风格选择 / 补充信息或附件 / 成片修改）
+当用户回复了选择、补充说明/参考文件，或看完视频后提出修改意见时，向**同一个 `session_id`** 发送回复（同样支持 `--file` / `--url`）：
 ```bash
 python3 scripts/generate_video.py reply "<用户反馈内容>" --session-id <session_id>
+# 返修时也可补充新的参考图或 PDF：
+python3 scripts/generate_video.py reply "按这张新参考图调整第 2 镜配色" --file "/abs/path/new_ref.png" --session-id <session_id>
 ```
 随后继续按第 2 步的 `status` 状态机流转（支持多轮补充与成片多版本迭代，新版视频会自动保存为 `_v2.mp4`、`_v3.mp4`）。
 

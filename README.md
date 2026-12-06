@@ -27,11 +27,12 @@ knowledge-video-integration-with-doubao-work/
 │           ├── SKILL.md                                 # 豆包工作 / Codex / Antigravity 通用多轮协作与升级协议
 │           ├── .env.example                             # 环境变量模板（复制为 .env 后填入真实 API Key）
 │           └── scripts/
-│               ├── generate_video.py                    # 唯一 CLI 入口（check / start / reply / status / list / version / upgrade）
+│               ├── generate_video.py                    # 唯一 CLI 入口（check / upload / start / reply / status / list / version / upgrade）
 │               └── kv/                                  # 按业务领域拆分的纯标准库模块包
 │                   ├── __init__.py                      # 版本号 VERSION 与仓库元数据
 │                   ├── config.py                        # Provider 配置、必需模型清单、APP_DIR 定位、.env 加载
-│                   ├── client.py                        # HTTP 客户端、429/503 重试、Session/Event/模型权限探测
+│                   ├── client.py                        # HTTP 客户端、流式 multipart 上传、Session/Event/模型权限探测
+│                   ├── files.py                         # Files API 上传、active 轮询、本地缓存复用与内容块构建
 │                   ├── state.py                         # .kv_state*.json 读写与会话状态记录
 │                   ├── preflight.py                     # check 自检、start 自动门禁与用户结论生成
 │                   ├── poller.py                        # 自适应轮询、签名 URL 去重、成片与预览图下载
@@ -149,6 +150,14 @@ CLI=.agents/skills/knowledge-video/scripts/generate_video.py
 python3 "$CLI" start "做一条约 60 秒的中文科普视频，用生活中的例子讲清楚什么是缓存。"
 python3 "$CLI" start "Make a 60-second English explainer about how caching works." --provider byteplus
 
+# 1b. 附带本地 PDF / 图片 / 视频材料发起制作（自动经 Files API 上传取得 download_url）
+python3 "$CLI" start "根据所附 PDF 制作 60 秒讲解视频，参考图用于第 1 镜配色" \
+  --file /abs/path/facts.pdf --file /abs/path/ref.png --doc-title "事实材料"
+
+# 1c. 单独上传文件或导入外部 HTTPS 链接到 Files API（查看 file_id 与 download_url）
+python3 "$CLI" upload /abs/path/facts.pdf
+python3 "$CLI" upload --url https://example.com/facts.pdf
+
 # 2. 查看进度（默认自适应等待；加 --wait 0 表示立即查一次当前快照）
 python3 "$CLI" status --wait 0
 python3 "$CLI" status --provider byteplus --wait 0
@@ -173,6 +182,19 @@ python3 "$CLI" list --provider byteplus
 ---
 
 ## 版本记录
+
+### v0.5.0（支持上传本地 PDF / 图片 / 视频材料至 Files API）
+
+**版本更新说明**：
+- **新增 `scripts/kv/files.py` 模块（零第三方依赖）**：
+  - 使用 Python 标准库 `http.client` 分块流式发送 `multipart/form-data`（支持 256 KiB 分块流式上传大文件不爆内存，支持代理与 HTTP 413 非 JSON 错误精准识别）；
+  - 统一走 Files API（`POST /files` `purpose=agent` → 轮询 `GET /files/{file_id}` 至 `status=active` 取得 `download_url` → 填入 `source.type="url"`），同时支持国内火山方舟（含最小权限 Key）与海外 BytePlus ModelArk；
+  - 支持官方文档全部材料格式：PDF（`document`，可选 `--doc-title` / `--doc-context`）、13 种图片格式（`image`）、MP4/AVI/MOV 视频（`video`，可选 `--video-fps 0.2–5`），前置拦截 `.docx`/`.pptx` 并提示导出 PDF，严格校验 1–20 内容块与 32,000 字符上限；
+  - 支持基于 SHA256 的本地已上传文件缓存复用（跨轮复用前自动调用 `GET /files/{id}` 校验仍为 `active` 并取有效 `download_url`，支持 `--no-file-cache` 强制重传）。
+- **CLI 与 Skill 扩展**：
+  - `start` 与 `reply` 新增 `--file`、`--url`、`--import-urls`、`--doc-title`、`--doc-context`、`--video-fps`、`--file-expire-days`、`--file-timeout`、`--no-file-cache`；
+  - 新增 `upload` 子命令，支持本地上传、`--url` 外部链接导入与 `--file-id` 状态查询；
+  - 已验证 `v0.4.1` 独立安装目录可直接通过 `upgrade` 自动同步新增的 `scripts/kv/files.py` 模块且零数据丢失。
 
 ### v0.4.1（精简仓库根目录，仅保留标准工程文件）
 

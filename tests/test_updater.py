@@ -59,7 +59,7 @@ class TestSkillUpdater(unittest.TestCase):
             SKILL_SRC,
             pure_zip,
             prefix="knowledge-video",
-            extra_files={"scripts/kv/files.py": '"""Future file upload module."""\nSUPPORTED = True\n'},
+            extra_files={"scripts/kv/feishu.py": '"""Future Feishu module."""\nSUPPORTED = True\n'},
         )
 
         res = upgrade_skill(target_dir=target, from_zip=str(pure_zip))
@@ -67,6 +67,7 @@ class TestSkillUpdater(unittest.TestCase):
         self.assertEqual(res["status"], "upgraded")
         # New future module synced; obsolete module & legacy flat script cleaned up
         self.assertTrue((target / "scripts" / "kv" / "files.py").is_file())
+        self.assertTrue((target / "scripts" / "kv" / "feishu.py").is_file())
         self.assertFalse((target / "scripts" / "kv" / "obsolete_old.py").exists())
         self.assertFalse((target / "generate_video.py").exists())
         self.assertIn("generate_video.py", res["removed_legacy_files"])
