@@ -38,14 +38,14 @@ jobs:
           mkdir -p "${STAGE}/knowledge-video"
           cp -R .agents/skills/knowledge-video/. "${STAGE}/knowledge-video/"
 
+          # Verify all Python files compile cleanly before stripping __pycache__
+          python3 -m compileall -q "${STAGE}/knowledge-video/scripts"
+
           # Strip any caches, secrets, or local runtime files
           find "${STAGE}/knowledge-video" \
             \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name '.DS_Store' \
                -o -name '.env' -o -name '.kv_state*.json' -o -name 'outputs' \) \
             -exec rm -rf {} +
-
-          # Verify all Python files compile cleanly
-          python3 -m compileall -q "${STAGE}/knowledge-video/scripts"
 
           (cd "${STAGE}" && zip -r "${GITHUB_WORKSPACE}/${{ steps.meta.outputs.asset }}" knowledge-video)
           sha256sum "${{ steps.meta.outputs.asset }}" > SHA256SUMS.txt
