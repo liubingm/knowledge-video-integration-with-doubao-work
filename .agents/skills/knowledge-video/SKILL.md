@@ -2,7 +2,7 @@
 name: knowledge-video
 description: >-
   通过火山方舟（Volcengine）或海外版 BytePlus ModelArk 知识视频 API 多轮对话生成和迭代讲解视频。当用户要求"生成一份 xxx 的介绍视频 / 制作科普或讲解视频 /
-  调用知识视频 Agent / 用 BytePlus 生成视频 / 检查知识视频环境"，或在视频制作过程中回复风格选择、补充说明、视频修改意见时激活。
+  调用知识视频 Agent / 用 BytePlus 生成视频 / 检查知识视频环境 / 升级知识视频 skill"，或在视频制作过程中回复风格选择、补充说明、视频修改意见时激活。
 ---
 
 # 知识视频多轮对话工作流
@@ -86,6 +86,18 @@ python3 scripts/generate_video.py reply "<用户反馈内容>" --session-id <ses
 ```bash
 python3 scripts/generate_video.py list
 ```
+
+### 5. 升级 Skill（独立/全局安装用户）
+当用户要求「升级知识视频 skill」或提供了新版压缩包（纯 Skill 包或 GitHub 整仓 zip）时，执行：
+```bash
+# 在线自动拉取 GitHub Release 最新纯 Skill 包并安全升级
+python3 scripts/generate_video.py upgrade
+
+# 或使用用户提供的本地 zip 离线升级
+python3 scripts/generate_video.py upgrade --from-zip "<zip文件路径>"
+```
+- `upgrade` 会整目录同步 `scripts/`（自动兼容未来新增/重命名的多 `.py` 模块）、`SKILL.md` 和 `.env.example`，**绝不触碰** `.env`、`.kv_state*.json` 和 `outputs/`，并在升级失败时自动回滚。
+- 升级完成后将返回的 `conclusion` 展示给用户，并提醒用户**新开一个对话**加载新版 Skill（可顺手跑一次 `check` 复检）。
 
 ## 注意事项
 - 同一 `session_id` 内**严格串行**调用 `reply`，等上一轮进入 `waiting_user` 或 `completed` 后再提交下一条。

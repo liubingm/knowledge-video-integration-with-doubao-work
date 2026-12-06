@@ -1,0 +1,71 @@
+name: Release Pure Skill Package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-skill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=knowledge-video-skill-${TAG}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Build pure Skill zip package
+        run: |
+          STAGE="$(mktemp -d)"
+          mkdir -p "${STAGE}/knowledge-video"
+          cp -R .agents/skills/knowledge-video/. "${STAGE}/knowledge-video/"
+
+          # Strip any caches, secrets, or local runtime files
+          find "${STAGE}/knowledge-video" \
+            \( -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' -o -name '.DS_Store' \
+               -o -name '.env' -o -name '.kv_state*.json' -o -name 'outputs' \) \
+            -exec rm -rf {} +
+
+          # Verify all Python files compile cleanly
+          python3 -m compileall -q "${STAGE}/knowledge-video/scripts"
+
+          (cd "${STAGE}" && zip -r "${GITHUB_WORKSPACE}/${{ steps.meta.outputs.asset }}" knowledge-video)
+          sha256sum "${{ steps.meta.outputs.asset }}" > SHA256SUMS.txt
+
+          echo "=== Packaged files ==="
+          unzip -l "${{ steps.meta.outputs.asset }}"
+
+      - name: Publish GitHub Release with pure Skill asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Knowledge Video Skill ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ### 终端用户下载（纯 Skill 包，推荐）
+
+            请直接下载下方附件 **`${{ steps.meta.outputs.asset }}`**（解压后顶层即为 `knowledge-video/`，无需从整仓深层目录提取）：
+
+            - **首次安装**：解压到豆包工作 / Codex / Antigravity 的全局 skills 目录，复制 `.env.example` 为 `.env` 并填入 API Key，执行 `python3 scripts/generate_video.py check` 即可。
+            - **老版本升级**：直接在对话框里说「升级知识视频 skill」，或把下载好的 zip 发给 Agent 执行 `python3 scripts/generate_video.py upgrade --from-zip <zip路径>`（自动保留 `.env`、会话状态与 `outputs/`）。
+          files: |
+            ${{ steps.meta.outputs.asset }}
+            SHA256SUMS.txt

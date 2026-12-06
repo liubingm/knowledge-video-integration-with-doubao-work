@@ -17,14 +17,26 @@
 
 ```text
 knowledge-video-integration-with-doubao-work/
-├── generate_video.py                                    # 根目录兼容入口（转发至 Skill 内置脚本，100% 兼容原有命令）
+├── generate_video.py                                    # 仓库根目录兼容入口（转发至 Skill 内置脚本，100% 兼容原有命令）
+├── .github/
+│   └── workflows/
+│       └── release-skill.yml                            # 推送 v* 标签时自动构建并发布纯 Skill 包到 GitHub Releases
+├── tests/                                               # 单元测试（仅放仓库根目录，不随 Skill 包分发）
 ├── .agents/
 │   └── skills/
-│       └── knowledge-video/                             # 标准自包含 Agent Skill 目录（可直接整包复制到全局 skills 目录）
-│           ├── SKILL.md                                 # 豆包工作 / Codex / Antigravity 通用多轮协作协议
+│       └── knowledge-video/                             # 标准自包含 Agent Skill 目录（Release 纯 Skill 包内容）
+│           ├── SKILL.md                                 # 豆包工作 / Codex / Antigravity 通用多轮协作与升级协议
 │           ├── .env.example                             # 便携安装用环境变量模板
 │           └── scripts/
-│               └── generate_video.py                    # 零依赖 Python 3.9+ 状态机 CLI（check / start / reply / status / list）
+│               ├── generate_video.py                    # 唯一 CLI 入口（check / start / reply / status / list / version / upgrade）
+│               └── kv/                                  # 按业务领域拆分的纯标准库模块包
+│                   ├── __init__.py                      # 版本号 VERSION 与仓库元数据
+│                   ├── config.py                        # Provider 配置、必需模型清单、APP_DIR 定位、.env 加载
+│                   ├── client.py                        # HTTP 客户端、429/503 重试、Session/Event/模型权限探测
+│                   ├── state.py                         # .kv_state*.json 读写与会话状态记录
+│                   ├── preflight.py                     # check 自检、start 自动门禁与用户结论生成
+│                   ├── poller.py                        # 自适应轮询、签名 URL 去重、成片与预览图下载
+│                   └── updater.py                       # upgrade 自升级引擎（整目录同步 scripts/ + 失败回滚）
 ├── .env.example                                         # 仓库根目录环境变量模板（复制为 .env 后填入真实 API Key）
 ├── .gitignore                                           # 忽略 .env、.kv_state*.json、outputs/ 等本地敏感与生成文件
 └── README.md                                            # 项目说明与安装使用指南
@@ -161,6 +173,16 @@ python3 generate_video.py list --provider byteplus
 
 ## 版本记录
 
+### v0.4.0（模块化拆分 `scripts/kv/` + `upgrade` 自升级 + GitHub Release 纯 Skill 包）
+
+**版本更新说明**：
+- **按业务领域拆分 `scripts/kv/` 模块包**：将原近千行单文件 `generate_video.py` 拆分为 `config.py`、`client.py`、`state.py`、`preflight.py`、`poller.py`、`updater.py` 六个职责清晰的纯标准库模块，对外保持唯一的 `scripts/generate_video.py` CLI 入口与 100% 命令兼容，为后续扩展文件上传（`files.py`）、飞书文档（`feishu.py`）预留扩展位。
+- **新增 `upgrade` 自升级与 `version` 子命令**：
+  - 在线一键升级：`python3 scripts/generate_video.py upgrade`（优先从 GitHub Releases 拉取纯 Skill 包，失败自动回退）；
+  - 离线包升级：`python3 scripts/generate_video.py upgrade --from-zip <zip路径>`（同时兼容纯 Skill zip 与 GitHub 整仓 zip）；
+  - 整目录原子替换 `scripts/`（确保未来新增、重命名或删除任意 `.py` 模块都能完整同步且不留残留），严格保护 `.env`、`.kv_state*.json`、`outputs/` 不被触碰；升级前做 `py_compile` 语法校验，升级后拉起新进程自检，异常自动回滚。
+- **GitHub Release 自动构建纯 Skill 压缩包**：新增 `.github/workflows/release-skill.yml`，每次推送 `v*` 标签自动打包 `knowledge-video-skill-vX.Y.Z.zip`（解压即顶层 `knowledge-video/`，无需从整仓深层目录提取）并附带 `SHA256SUMS.txt` 发布到 GitHub Releases。
+
 ### v0.3.1（按官方文档完善 `check` 权限校验 + 结论提示 + 修复签名 URL 重复问题）
 
 **版本更新说明**：
@@ -173,24 +195,33 @@ python3 generate_video.py list --provider byteplus
 
 ---
 
-## 如何升级 Skill
+## 如何安装纯 Skill 包与升级
 
-### 场景 1：整仓使用（Git 克隆目录）
+### 终端用户下载纯 Skill 包（推荐）
+直接前往 [GitHub Releases 最新版本](https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/latest)，下载附件 **`knowledge-video-skill-vX.Y.Z.zip`**（解压后顶层即为 `knowledge-video/`，无需点击仓库首页的 Download ZIP 去深层目录翻找）：
+1. 将解压后的 `knowledge-video/` 放到豆包工作 / Codex / Antigravity 的全局 skills 目录；
+2. 复制目录内的 `.env.example` 为 `.env`，填入 API Key；
+3. 执行 `python3 scripts/generate_video.py check`，看到「恭喜您安装成功」后新开对话即可使用。
+
+### 场景 1：独立安装在全局 Skills 目录的升级（推荐）
+直接在对话框说 **「升级知识视频 skill」**，或把下载好的新版 zip 发给 Agent，Agent 会自动调用：
+```bash
+# 方式 A：在线自动拉取最新 Release 纯 Skill 包
+python3 scripts/generate_video.py upgrade
+
+# 方式 B：使用本地下载的 zip 离线升级（同时兼容纯 Skill 包与整仓 zip）
+python3 scripts/generate_video.py upgrade --from-zip /path/to/knowledge-video-skill-v0.4.0.zip
+```
+`upgrade` 会自动整目录同步 `scripts/`（含所有 `.py` 模块）、`SKILL.md` 和 `.env.example`，清理旧版平铺的 `generate_video.py`，并**严格保留**你的 `.env`、`.kv_state*.json` 和 `outputs/`；升级后新开对话即可生效。
+
+*(注：若你当前是从 `v0.1.0` / `v0.2.0` / `v0.3.x` 首次升级到 `v0.4.0`，旧版脚本尚未内置 `upgrade` 命令，可先下载一次 `knowledge-video-skill-v0.4.0.zip`，保留原 `.env`、`.kv_state*.json`、`outputs/` 并替换 `SKILL.md` 与 `scripts/`；升级到 `v0.4.0` 后，后续所有版本均可一键 `upgrade`。)*
+
+### 场景 2：整仓使用（Git 克隆目录）
 ```bash
 git pull
 python3 generate_video.py check
 ```
 本地 `.env`、`.kv_state*.json` 和 `outputs/` 已被 `.gitignore` 忽略，升级不会覆盖你的 API Key 和历史会话。
-
-### 场景 2：独立安装在全局 Skills 目录（如豆包工作 `/Users/<user>/DoubaoWork/skills/knowledge-video/`）
-- **从 `v0.3.0` 升级到 `v0.3.1`**（目录结构相同）：
-  1. 保留现有目录中的 `.env`、`.kv_state*.json`、`outputs/`；
-  2. 用新版覆盖 `SKILL.md` 和 `scripts/generate_video.py`；
-  3. 运行 `python3 scripts/generate_video.py check` 复检，并新开对话加载新版 Skill。
-- **从 `v0.1.0` / `v0.2.0` 升级到 `v0.3.1`**（脚本迁入了 `scripts/` 子目录）：
-  1. 备份旧目录里的 `.env`（以及需要保留的 `.kv_state*.json`、`outputs/`）；
-  2. 用新版 `.agents/skills/knowledge-video/` 替换旧的 `knowledge-video/` 目录（移除旧版平铺在顶层的 `generate_video.py`）；
-  3. 把 `.env`（及历史数据）放回 `knowledge-video/` 目录，运行 `python3 scripts/generate_video.py check` 确认返回「恭喜您安装成功」，再新开对话即可。
 
 ### v0.3.0（标准自包含 Skill 结构 + `check` 环境自检与 `start` 首次门禁）
 
