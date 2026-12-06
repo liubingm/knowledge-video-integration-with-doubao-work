@@ -34,7 +34,14 @@ python3 scripts/generate_video.py check
 # 若使用 BytePlus：
 python3 scripts/generate_video.py check --provider byteplus
 ```
-- `check` 会自动校验：API Key 有效性 → `GET /models` 核心模型已开通（Volcengine 3 个 / BytePlus 2 个）→ `POST /sessions`（`scene="knowledge-video"`）开白权限，并自动删除测试会话不留残留；语音/配乐资源（`seed-tts-2.0`、`seed-audio-1.0`）不在 `/models` 目录中，会标记为 `manual_confirm` 提示而不误拦截。
+- `check` 按官方文档「前置条件」逐项校验，全程零费用：
+  1. **API Key**：已配置且非占位符；
+  2. **知识视频场景权限**：`POST /sessions`（`scene="knowledge-video"`）可创建，并自动删除测试会话不留残留；
+  3. **Key 的模型访问权限**：知识视频服务制作时使用调用方 Key 的模型权限，因此逐一探测文档列出的必需模型（Volcengine：DeepSeek / Seedream / Seedance；BytePlus：Seedream / Seedance），故意传无效参数不触发真实生成。`403` 表示 Key 未授权该模型，`404` 表示账号未开通。
+  - 语音/配乐资源（`seed-tts-2.0`、`seed-audio-1.0`）无法用方舟 Key 探测，标记为 `manual_confirm`。
+- **向用户展示检查结论**：`check` 输出中的 `conclusion` 字段是面向用户的结论，请原样展示给用户：
+  - 通过时：「恭喜您安装成功！您可以通过一句话描述生成视频，比如“使用知识视频skill，生成一份介绍向量数据库的60s视频”。」
+  - 不通过时：展示未通过原因，并提示用户联系提供 API Key 的相关同事；不要继续执行 `start`。
 - **自动兜底**：即使未手动跑 `check`，每次新环境或更换 Key 后首次执行 `start` 时，脚本也会自动触发一次 `check` 门禁，不通过则立刻报错退出，避免盲等 15 分钟。
 - 若 `check` 失败，直接向用户展示 `checks` 中缺失的模型 ID 或权限错误并引导去控制台开通，不要继续 `start`。
 

@@ -4,7 +4,7 @@
 纯 Python 标准库，兼容 Python 3.9+
 
 面向豆包工作 / Codex / Antigravity 与终端多轮协作设计：
-- check  : 环境自检（校验 API Key、GET /models 必需模型可用性、knowledge-video 场景开白并自动清理测试会话）
+- check  : 环境自检（API Key 配置、knowledge-video 场景权限、Key 对必需模型的访问权限，零费用）
 - start  : 创建会话、提交首条需求，并在等待窗口内轮询，退出时输出结构化 JSON（新环境/换 Key 时自动先执行 check 门禁）
 - reply  : 向已有会话补充信息 / 确认风格 / 提交成片修改意见，并继续轮询
 - status : 查询已有会话最新进度或继续等待本轮完成（默认复用最近会话）
@@ -41,10 +41,11 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
         "state_file": ".kv_state.json",
         "output_subdir": "",
+        # 官方文档「前置条件 - 开通服务与模型」列出的模型；API Key 必须具有这些模型的访问权限
         "required_models": [
-            "deepseek-v4-1-flash-261017",
-            "doubao-seedream-5-0-pro-260628",
-            "doubao-seedance-2-5-260628",
+            {"id": "deepseek-v4-1-flash-261017", "kind": "chat", "purpose": "理解材料、生成剧本与调度工具"},
+            {"id": "doubao-seedream-5-0-pro-260628", "kind": "image", "purpose": "生成图片素材"},
+            {"id": "doubao-seedance-2-5-260628", "kind": "video", "purpose": "生成视频素材"},
         ],
         "manual_confirm_models": [
             "seed-tts-2.0",
@@ -59,8 +60,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "state_file": ".kv_state.byteplus.json",
         "output_subdir": "byteplus",
         "required_models": [
-            "dola-seedream-5-0-pro-260628",
-            "dreamina-seedance-2-5-260628",
+            {"id": "dola-seedream-5-0-pro-260628", "kind": "image", "purpose": "生成图片素材"},
+            {"id": "dreamina-seedance-2-5-260628", "kind": "video", "purpose": "生成视频素材"},
         ],
         "manual_confirm_models": [
             "seed-tts-2.0",
@@ -291,15 +292,54 @@ class ArkKnowledgeVideoClient:
 
         raise RuntimeError(f"Exceeded max retries on {method} {path}")
 
-    def list_models(self) -> Tuple[List[str], str]:
-        data, req_id = self._request("GET", "/models", max_retries=2)
-        items = data.get("data") or []
-        ids = [
-            str(item.get("id"))
-            for item in items
-            if isinstance(item, dict) and item.get("id")
-        ]
-        return ids, req_id
+    def probe_model_access(self, model_id: str, kind: str) -> Dict[str, Any]:
+        """
+        零费用探测当前 API Key 对某模型的调用权限：故意传入无效参数，不会触发真实推理/生成。
+        - 400 InvalidParameter          => 鉴权与模型权限通过（granted）
+        - 403 AccessDenied              => API Key 未授权该模型（key_not_authorized）
+        - 404 InvalidEndpointOrModel.*  => 账号未开通该模型或模型 ID 不存在（not_activated）
+        - 401                           => API Key 无效（auth_failed）
+        """
+        if kind == "chat":
+            path, body = "/chat/completions", {"model": model_id, "messages": []}
+        elif kind == "image":
+            path, body = "/images/generations", {"model": model_id, "prompt": "preflight", "size": "1x1"}
+        elif kind == "video":
+            path, body = "/contents/generations/tasks", {"model": model_id, "content": []}
+        else:
+            raise ValueError(f"unknown probe kind: {kind}")
+
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                # 理论上无效参数不会成功；若成功也说明有权限
+                return {"result": "granted", "http": resp.status, "request_id": resp.headers.get("X-Request-Id", "")}
+        except urllib.error.HTTPError as e:
+            req_id = e.headers.get("X-Request-Id", "")
+            code = ""
+            try:
+                code = (json.loads(e.read().decode("utf-8", errors="replace") or "{}").get("error") or {}).get("code", "")
+            except Exception:
+                pass
+            if e.code == 400:
+                result = "granted"
+            elif e.code == 403:
+                result = "key_not_authorized"
+            elif e.code == 404:
+                result = "not_activated"
+            elif e.code == 401:
+                result = "auth_failed"
+            else:
+                result = "unknown"
+            return {"result": result, "http": e.code, "code": code, "request_id": req_id}
+        except urllib.error.URLError as e:
+            return {"result": "network_error", "error": str(e)}
 
     def create_session(self, title: str, vault_ids: Optional[List[str]] = None) -> Tuple[str, str]:
         job_id = f"kv-{uuid.uuid4().hex[:12]}"
@@ -379,6 +419,17 @@ def extract_all_https_urls(text: str) -> List[str]:
     return result
 
 
+def strip_url_query(url: str) -> str:
+    """去掉签名等查询参数，得到稳定的资源标识（服务端每次返回的签名 URL 都不同）。"""
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def normalize_event_text(text: str) -> str:
+    """用于判断同一事件内容是否变化：忽略签名 URL 的查询参数差异。"""
+    return re.sub(r"(https://[^\s\"'<>`)\]?]+)\?[^\s\"'<>`)\]]*", r"\1", text)
+
+
 def classify_urls(urls: List[str]) -> Tuple[List[str], List[str]]:
     """区分视频下载链接与预览图链接。"""
     videos: List[str] = []
@@ -412,18 +463,19 @@ def run_preflight_check(
     state_file: Path,
 ) -> Dict[str, Any]:
     """
-    环境自检（供 check 子命令与 start 首次门禁共用）：
-    1. 校验 API Key 是否已配置且非占位符；
-    2. 调用 GET /models 校验鉴权与可枚举的核心配套模型；
-    3. 调用 POST /sessions (scene=knowledge-video) 校验白名单权限，并立即 DELETE 清理；
-    4. 语音/配乐资源（seed-tts-2.0 / seed-audio-1.0）标记为 manual_confirm，不误报拦截。
+    环境自检（供 check 子命令与 start 首次门禁共用），对应官方文档「前置条件」三项：
+    1. API Key：已配置且非占位符；
+    2. Managed Agents 与知识视频场景权限：POST /sessions (scene=knowledge-video) 可创建，并立即 DELETE 清理；
+    3. API Key 模型访问权限：对文档列出的必需模型逐一做零费用探测（故意传无效参数，不触发真实推理/生成），
+       400=有权限，403=Key 未授权该模型，404=账号未开通该模型。
+    语音/配乐资源（seed-tts-2.0 / seed-audio-1.0）由服务端或语音控制台管理，无法用方舟 API Key 探测，标记为 manual_confirm。
     """
     load_dotenv(APP_DIR / ".env")
     cfg = PROVIDERS[provider]
     api_key_env = str(cfg["api_key_env"])
     base_url_env = str(cfg["base_url_env"])
     default_base_url = str(cfg["default_base_url"])
-    required_models: List[str] = list(cfg["required_models"])
+    required_models: List[Dict[str, str]] = list(cfg["required_models"])
     manual_confirm_models: List[str] = list(cfg["manual_confirm_models"])
 
     api_key = os.environ.get(api_key_env, "").strip()
@@ -435,68 +487,54 @@ def run_preflight_check(
             "env_var": api_key_env,
             "fingerprint": "",
         },
-        "models_api": {
-            "ok": False,
-            "total_visible": 0,
-            "required_found": [],
-            "required_missing": required_models,
-            "manual_confirm": manual_confirm_models,
-            "manual_confirm_note": (
-                "语音/配乐资源由语音控制台或服务端 preset 托管，通常不出现在 /models 目录中；"
-                "若首次生成提示语音模型不可用，再前往控制台开通。"
-            ),
-        },
         "knowledge_video_scene": {
             "ok": False,
             "test_session_id": None,
             "cleaned_up": False,
         },
+        "model_access": {
+            "ok": False,
+            "models": [],
+            "manual_confirm": manual_confirm_models,
+            "manual_confirm_note": (
+                "语音/配乐资源由服务端或豆包语音控制台管理，无法用方舟 API Key 探测；"
+                "若生成时提示语音不可用，请联系管理员在控制台开通。"
+            ),
+        },
     }
     errors: List[str] = []
 
-    if is_placeholder_key(api_key):
-        errors.append(
-            f"未配置有效的 {api_key_env}（provider={provider}），请在 {APP_DIR / '.env'} 或环境变量中填入真实 API Key。"
-        )
+    def _result(ok: bool) -> Dict[str, Any]:
+        if ok:
+            conclusion = (
+                "恭喜您安装成功！您可以通过一句话描述生成视频，"
+                "比如“使用知识视频skill，生成一份介绍向量数据库的60s视频”。"
+            )
+        else:
+            reason = "；".join(e.rstrip("。； ") for e in errors) if errors else "环境自检未通过"
+            conclusion = f"安装检查未通过：{reason}。请联系提供 API Key 的相关同事。"
         return {
-            "ok": False,
+            "ok": ok,
             "provider": provider,
-            "status": "failed",
+            "status": "ready" if ok else "failed",
+            "conclusion": conclusion,
             "app_dir": str(APP_DIR),
             "base_url": base_url,
             "checks": checks,
-            "error": "；".join(errors),
+            "error": "；".join(errors) if errors else None,
         }
+
+    # 1. API Key 配置
+    if is_placeholder_key(api_key):
+        errors.append(f"未配置有效的 {api_key_env}（请在 {APP_DIR / '.env'} 中填入 API Key）")
+        return _result(False)
 
     fp = key_fingerprint(api_key)
     checks["api_key"]["ok"] = True
     checks["api_key"]["fingerprint"] = fp
     client = ArkKnowledgeVideoClient(api_key=api_key, base_url=base_url)
 
-    # 1. GET /models 检查鉴权与核心模型
-    try:
-        available_ids, models_req_id = client.list_models()
-        available_set = set(available_ids)
-        found = [m for m in required_models if m in available_set]
-        missing = [m for m in required_models if m not in available_set]
-        checks["models_api"].update(
-            {
-                "ok": len(missing) == 0,
-                "request_id": models_req_id,
-                "total_visible": len(available_ids),
-                "required_found": found,
-                "required_missing": missing,
-            }
-        )
-        if missing:
-            errors.append(
-                f"以下必需模型未在 /models 已开通列表中找到：{', '.join(missing)}（请前往控制台模型开通管理确认）"
-            )
-    except Exception as exc:
-        checks["models_api"]["error"] = str(exc)
-        errors.append(f"GET /models 检查失败：{exc}")
-
-    # 2. POST /sessions (scene=knowledge-video) 检查开白权限并清理测试会话
+    # 2. Managed Agents / 知识视频场景权限（创建后立即删除，不产生生成费用）
     test_sid: Optional[str] = None
     try:
         test_sid, create_req_id = client.create_session(title="knowledge-video preflight check")
@@ -504,8 +542,17 @@ def run_preflight_check(
         checks["knowledge_video_scene"]["test_session_id"] = test_sid
         checks["knowledge_video_scene"]["create_request_id"] = create_req_id
     except Exception as exc:
-        checks["knowledge_video_scene"]["error"] = str(exc)
-        errors.append(f"knowledge-video 场景权限检查失败：{exc}")
+        msg = str(exc)
+        checks["knowledge_video_scene"]["error"] = msg
+        if "HTTP 401" in msg:
+            errors.append("API Key 无效或与接入地址不属于同一环境（401）")
+            state.pop("verification", None)
+            save_state(state_file, state)
+            return _result(False)
+        elif "HTTP 403" in msg:
+            errors.append("账号未开通 Managed Agents 或知识视频场景权限（403）")
+        else:
+            errors.append(f"知识视频会话创建失败（{msg[:200]}）")
     finally:
         if test_sid:
             try:
@@ -514,29 +561,51 @@ def run_preflight_check(
             except Exception as exc:
                 checks["knowledge_video_scene"]["cleanup_error"] = str(exc)
 
+    # 3. API Key 对必需模型的访问权限（零费用探测）
+    model_rows: List[Dict[str, Any]] = []
+    not_authorized: List[str] = []
+    not_activated: List[str] = []
+    other_failed: List[str] = []
+    for m in required_models:
+        probe = client.probe_model_access(m["id"], m["kind"])
+        row = {"id": m["id"], "purpose": m["purpose"], **probe}
+        model_rows.append(row)
+        if probe["result"] == "key_not_authorized":
+            not_authorized.append(m["id"])
+        elif probe["result"] == "not_activated":
+            not_activated.append(m["id"])
+        elif probe["result"] != "granted":
+            other_failed.append(f"{m['id']}({probe.get('http') or probe.get('error')})")
+    checks["model_access"]["models"] = model_rows
+    checks["model_access"]["ok"] = not (not_authorized or not_activated or other_failed)
+    if not_authorized:
+        errors.append(
+            f"当前 API Key 未授权知识视频必需模型 {', '.join(not_authorized)}"
+            "（知识视频制作时使用该 Key 的模型权限，需在 API Key 管理中为该 Key 勾选这些模型）"
+        )
+    if not_activated:
+        errors.append(f"账号未开通模型 {', '.join(not_activated)}")
+    if other_failed:
+        errors.append(f"模型权限探测异常 {', '.join(other_failed)}")
+
     all_ok = (
         checks["api_key"]["ok"]
-        and checks["models_api"]["ok"]
         and checks["knowledge_video_scene"]["ok"]
+        and checks["model_access"]["ok"]
     )
     if all_ok:
         state["verification"] = {
             "key_fingerprint": fp,
             "base_url": base_url,
             "verified_at": now_iso(),
-            "required_models": required_models,
+            "required_models": [m["id"] for m in required_models],
         }
-        save_state(state_file, state)
+    else:
+        # 自检失败时清除旧的通过记录，保证下次 start 仍会触发门禁
+        state.pop("verification", None)
+    save_state(state_file, state)
 
-    return {
-        "ok": all_ok,
-        "provider": provider,
-        "status": "ready" if all_ok else "failed",
-        "app_dir": str(APP_DIR),
-        "base_url": base_url,
-        "checks": checks,
-        "error": "；".join(errors) if errors else None,
-    }
+    return _result(all_ok)
 
 
 def needs_preflight(provider: str, state: Dict[str, Any], force_check: bool) -> bool:
@@ -640,7 +709,7 @@ def poll_session(
                 continue
 
             prev = seen_events.get(ev_id)
-            if prev is None or prev.get("text") != text:
+            if prev is None or normalize_event_text(prev.get("text", "")) != normalize_event_text(text):
                 seen_events[ev_id] = {"type": ev_type, "processed_at": ts, "text": text}
                 new_messages.append({"id": ev_id, "processed_at": ts, "text": text})
 
@@ -650,7 +719,7 @@ def poll_session(
             if v_urls:
                 pending_internal.discard(ev_id)
                 for vu in v_urls:
-                    if vu not in downloaded_videos:
+                    if strip_url_query(vu) not in {strip_url_query(u) for u in downloaded_videos}:
                         new_video_urls.append(vu)
                         if not no_download:
                             if output_override and len(new_video_paths) == 0:
@@ -668,7 +737,7 @@ def poll_session(
 
             if i_urls and not no_download:
                 for iu in i_urls:
-                    if iu not in downloaded_images:
+                    if strip_url_query(iu) not in {strip_url_query(u) for u in downloaded_images}:
                         ext = Path(urllib.parse.urlsplit(iu).path).suffix.lower() or ".png"
                         idx = len(downloaded_images) + 1
                         img_target = output_dir / session_id / "previews" / f"preview_{idx}{ext}"
@@ -789,7 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_provider_arg(parser, is_subcommand=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_check = sub.add_parser("check", help="安装/环境自检：验证 API Key、必需模型与 knowledge-video 白名单")
+    p_check = sub.add_parser("check", help="安装/环境自检：验证 API Key、knowledge-video 场景权限与 Key 的必需模型访问权限")
     add_provider_arg(p_check, is_subcommand=True)
 
     p_start = sub.add_parser("start", help="创建新会话并提交首条制作需求")

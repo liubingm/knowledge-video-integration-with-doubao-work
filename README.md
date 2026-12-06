@@ -105,10 +105,10 @@ BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3
 ### 第二步：运行安装自检（推荐）
 
 ```bash
-# 自检火山方舟（校验 Key、3 个核心模型与 knowledge-video 白名单，自动清理测试会话）
+# 自检火山方舟（Key 配置、knowledge-video 场景权限、Key 对 3 个必需模型的访问权限，零费用）
 python3 generate_video.py check
 
-# 自检 BytePlus ModelArk（校验 Key、2 个核心模型与 knowledge-video 白名单）
+# 自检 BytePlus ModelArk（Key 配置、场景权限、Key 对 2 个必需模型的访问权限）
 python3 generate_video.py check --provider byteplus
 ```
 
@@ -153,12 +153,44 @@ python3 generate_video.py list --provider byteplus
 ## 常见问题排查
 
 - **提示 `ARK_API_KEY` 缺失**：确认项目根目录下已创建 `.env` 且变量名拼写正确。
-- **提示 401 / 403 鉴权或权限错误**：核对 API Key 是否有效、账号是否已完成 `knowledge-video` 开白以及 5 个配套模型是否全部开通。
+- **提示 401 / 403 鉴权或权限错误**：先运行 `check` 定位。知识视频服务制作时使用调用方 API Key 的模型权限，Key 需同时具备 `knowledge-video` 场景权限和必需模型的访问权限。
+- **生成十几秒内失败、事件中出现 `model_request_failed_error`**：通常是 Key 未授权必需模型，`check` 的 `model_access` 会列出具体缺失的模型。
 - **单轮耗时较长**：实测 6 套真实风格预览耗时约 15–26 分钟，正式成片渲染约 20–60 分钟；脚本已默认启用 `120s/10s → 300s/15s → 600s/20s` 自适应退避，不会中断云端任务，也不会刷屏。
 
 ---
 
 ## 版本记录
+
+### v0.3.1（按官方文档完善 `check` 权限校验 + 结论提示 + 修复签名 URL 重复问题）
+
+**版本更新说明**：
+- **按官方文档前置条件完善 `check`（全程零费用）**：
+  1. API Key 已配置且非占位符；
+  2. `POST /sessions`（`scene="knowledge-video"`）可创建并立即 `DELETE`，并区分 401（Key 无效）与 403（场景无权限）；
+  3. **Key 对必需模型的访问权限**：实测确认知识视频制作时使用调用方 API Key 的模型权限（`deepseek-v4-1-flash-261017`、`doubao-seedream-5-0-pro-260628`、`doubao-seedance-2-5-260628`；BytePlus 为 `dola-seedream-5-0-pro-260628`、`dreamina-seedance-2-5-260628`）。改为故意传无效参数做零费用探测：400=有权限、403=Key 未授权、404=账号未开通，移除会造成受限 Key 假通过的 `GET /models` 检查。
+- **新增面向用户的 `conclusion` 结论字段**：通过时明确提示安装成功及示例一句话用法；不通过时给出原因并提示联系提供 API Key 的相关同事；失败时清除旧校验记录以触发 `start` 门禁。
+- **修复签名 URL 刷新导致的轮询重复问题（自 `v0.1.0` 存在）**：去重判断消息与下载链接时忽略签名查询参数，彻底解决预览图被重复下载几十上百次、旧消息反复刷屏、同会话返修误判旧成片为新版以及 `.kv_state*.json` 膨胀的问题。
+
+---
+
+## 如何升级 Skill
+
+### 场景 1：整仓使用（Git 克隆目录）
+```bash
+git pull
+python3 generate_video.py check
+```
+本地 `.env`、`.kv_state*.json` 和 `outputs/` 已被 `.gitignore` 忽略，升级不会覆盖你的 API Key 和历史会话。
+
+### 场景 2：独立安装在全局 Skills 目录（如豆包工作 `/Users/<user>/DoubaoWork/skills/knowledge-video/`）
+- **从 `v0.3.0` 升级到 `v0.3.1`**（目录结构相同）：
+  1. 保留现有目录中的 `.env`、`.kv_state*.json`、`outputs/`；
+  2. 用新版覆盖 `SKILL.md` 和 `scripts/generate_video.py`；
+  3. 运行 `python3 scripts/generate_video.py check` 复检，并新开对话加载新版 Skill。
+- **从 `v0.1.0` / `v0.2.0` 升级到 `v0.3.1`**（脚本迁入了 `scripts/` 子目录）：
+  1. 备份旧目录里的 `.env`（以及需要保留的 `.kv_state*.json`、`outputs/`）；
+  2. 用新版 `.agents/skills/knowledge-video/` 替换旧的 `knowledge-video/` 目录（移除旧版平铺在顶层的 `generate_video.py`）；
+  3. 把 `.env`（及历史数据）放回 `knowledge-video/` 目录，运行 `python3 scripts/generate_video.py check` 确认返回「恭喜您安装成功」，再新开对话即可。
 
 ### v0.3.0（标准自包含 Skill 结构 + `check` 环境自检与 `start` 首次门禁）
 
