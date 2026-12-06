@@ -65,12 +65,20 @@ jobs:
           name: Knowledge Video Skill ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           body: |
-            ### 终端用户下载（纯 Skill 包，推荐）
+            ### 终端用户安装（纯 Skill 包，无需手动解压、无需查找全局 skills 目录）
 
-            请直接下载下方附件 **`${{ steps.meta.outputs.asset }}`**（解压后顶层即为 `knowledge-video/`，无需从整仓深层目录提取）：
+            下方附件 **`${{ steps.meta.outputs.asset }}`** 解压后顶层即为标准自包含 `knowledge-video/` 目录（零第三方依赖），直接下载链接：
+            `https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/download/${{ steps.meta.outputs.tag }}/${{ steps.meta.outputs.asset }}`
 
-            - **首次安装**：解压到豆包工作 / Codex / Antigravity 的全局 skills 目录，复制 `.env.example` 为 `.env` 并填入 API Key，执行 `python3 scripts/generate_video.py check` 即可。
-            - **老版本升级**：直接在对话框里说「升级知识视频 skill」，或把下载好的 zip 发给 Agent 执行 `python3 scripts/generate_video.py upgrade --from-zip <zip路径>`（自动保留 `.env`、会话状态与 `outputs/`）。
+            #### 首次安装（豆包工作 / Codex / Antigravity 对话内 2 步完成）
+            1. **直接上传下方 `${{ steps.meta.outputs.asset }}`** 到豆包工作对话框，**或直接粘贴上方 GitHub 下载直链**（需本机可访问 GitHub）；
+            2. **发送提示词**：
+               > 请帮我安装「知识视频 skill（knowledge-video）」到豆包工作全局 skills 目录（如已存在旧版请保留原有 `.env`、`.kv_state*.json` 和 `outputs/`）。
+            3. 安装完成后，在对话框中将 API Key 写入 `.env`，**新开一个对话**发送「检查知识视频环境」，看到「恭喜您安装成功」即可使用。
+
+            #### 老版本升级（`v0.4.0+`）
+            - **在线一键升级**：直接在豆包工作对话框说「升级知识视频 skill」；
+            - **离线压缩包升级**：上传 `${{ steps.meta.outputs.asset }}` 到对话框并说「用这个压缩包升级知识视频 skill」（自动保留 `.env`、会话状态与 `outputs/`）。
           files: |
             ${{ steps.meta.outputs.asset }}
             SHA256SUMS.txt

@@ -90,7 +90,23 @@ python3 --version
 
 ## 4. 安装与部署步骤
 
-### 第一步：克隆项目并配置 API Key
+### 方式一：终端用户推荐 —— 在豆包工作等 Agent 对话中 2 步自动安装（零解压、零找目录）
+
+纯 Skill 压缩包（`knowledge-video-skill-v0.5.3.zip`）解压后顶层即为标准自包含目录 `knowledge-video/`，**无需用户手动解压缩，也无需自己查找全局 skills 目录**：
+
+1. **提供安装包（二选一）**：
+   - **直接上传 zip（推荐，内网/受限网络同样适用）**：前往 [GitHub Releases 最新版本](https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/latest) 下载 `knowledge-video-skill-v0.5.3.zip`（或使用团队分发的压缩包），直接拖入/上传到豆包工作（或 Codex / Antigravity）对话框；
+   - **直接粘贴 GitHub 直链（需本机可访问 GitHub）**：直接在对话框粘贴直链：
+     `https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/download/v0.5.3/knowledge-video-skill-v0.5.3.zip`
+2. **发送一句安装提示词**（Agent 会自动完成下载/解压并安装到全局 skills 目录）：
+   > 请帮我安装「知识视频 skill（`knowledge-video`）」到豆包工作全局 skills 目录（如已存在旧版请保留原有 `.env`、`.kv_state*.json` 和 `outputs/`）。
+3. **配置 API Key 并自检**：
+   - 在同一对话框发送：把刚安装的 `knowledge-video` 目录内 `.env.example` 复制为 `.env` 并写入你的 `ARK_API_KEY`（海外版填 `KV_PROVIDER=byteplus` 和 `BYTEPLUS_ARK_API_KEY`）；
+   - **新开一个对话**加载新 Skill，输入 **「检查知识视频环境」**（零费用校验场景权限与必需模型权限），看到「恭喜您安装成功」即可直接对话制作视频。
+
+### 方式二：开发者 / 整仓 Git 克隆部署（可选）
+
+#### 第一步：克隆项目并配置 API Key
 
 ```bash
 git clone https://github.com/liubingm/knowledge-video-integration-with-doubao-work.git
@@ -113,7 +129,7 @@ BYTEPLUS_ARK_API_KEY=你的BytePlus_API_KEY
 BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3
 ```
 
-### 第二步：运行安装自检（推荐）
+#### 第二步：运行安装自检（推荐）
 
 ```bash
 # 自检火山方舟（Key 配置、knowledge-video 场景权限、Key 对 3 个必需模型的访问权限，零费用）
@@ -125,12 +141,12 @@ python3 .agents/skills/knowledge-video/scripts/generate_video.py check --provide
 
 返回 `"ok": true, "status": "ready"` 即表示环境就绪（即便跳过手动 `check`，首次执行 `start` 时也会自动触发一次自检门禁）。
 
-### 第三步：接入你的 Code Agent（豆包工作 / Codex / Antigravity）
+#### 第三步：接入你的 Code Agent（豆包工作 / Codex / Antigravity）
 
 本项目已内置标准 `.agents/skills/knowledge-video/SKILL.md`：
 
 - **Antigravity / 豆包工作 / Codex（支持 `.agents/skills/` 自动发现）**：
-  - 直接将本项目目录作为工作区打开，或将 `.agents/skills/knowledge-video/` 复制到你的工作区 / 全局 skills 目录即可自动生效。
+  - 直接将本项目目录作为工作区打开即可自动生效（如希望全局使用，请优先采用上方「方式一」在对话中一键安装纯 Skill 包）。
 - **使用方式（自然语言直接对话）**：
   1. 在对话框中直接输入：
      > 生成一份 60 秒的中文科普视频，讲清楚什么是 TPU
@@ -140,7 +156,7 @@ python3 .agents/skills/knowledge-video/scripts/generate_video.py check --provide
   4. 约 20–60 分钟正式渲染完成后，视频会自动下载到 `outputs/<session_id>_v1.mp4`。
   5. 看完视频后如不满意，直接在对话框提修改意见，Agent 会自动向同一会话发送 `reply` 迭代出 `_v2.mp4`。
 
-### 第四步：也可以直接在终端手动使用 CLI
+#### 第四步：也可以直接在终端手动使用 CLI
 
 ```bash
 # 以下示例在仓库根目录执行（若在独立 Skill 目录执行，路径简写为 scripts/generate_video.py）
@@ -247,24 +263,26 @@ python3 "$CLI" list --provider byteplus
 
 ## 如何安装纯 Skill 包与升级
 
-### 终端用户下载纯 Skill 包（推荐）
-直接前往 [GitHub Releases 最新版本](https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/latest)，下载附件 **`knowledge-video-skill-vX.Y.Z.zip`**（解压后顶层即为 `knowledge-video/`，无需点击仓库首页的 Download ZIP 去深层目录翻找）：
-1. 将解压后的 `knowledge-video/` 放到豆包工作 / Codex / Antigravity 的全局 skills 目录；
-2. 复制目录内的 `.env.example` 为 `.env`，填入 API Key；
-3. 执行 `python3 scripts/generate_video.py check`，看到「恭喜您安装成功」后新开对话即可使用。
+### 终端用户一键自动安装纯 Skill 包（推荐，无需手工解压、无需查找全局 skills 目录）
+`knowledge-video-skill-v0.5.3.zip` 解压后顶层即为标准自包含 `knowledge-video/` 目录。在豆包工作等 Agent 对话中只需 **2 步**：
+1. **上传 zip 文件**（从 [GitHub Releases 最新版本](https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/latest) 下载或由团队分发），**或直接粘贴 GitHub 直链**：
+   `https://github.com/liubingm/knowledge-video-integration-with-doubao-work/releases/download/v0.5.3/knowledge-video-skill-v0.5.3.zip`（需本机可访问 GitHub）；
+2. **发送提示词**：`请帮我安装「知识视频 skill（knowledge-video）」到豆包工作全局 skills 目录（如已存在旧版请保留原有 .env、.kv_state*.json 和 outputs/）。`
+
+安装完成后，在对话框让 Agent 将 `.env.example` 复制为 `.env` 并写入 API Key，**新开对话**输入「检查知识视频环境」，看到「恭喜您安装成功」即可使用。（如需手动解压，仅作备用：解压后把顶层 `knowledge-video/` 放入全局 skills 目录，配置 `.env` 后运行 `python3 scripts/generate_video.py check`。）
 
 ### 场景 1：独立安装在全局 Skills 目录的升级（推荐）
-直接在对话框说 **「升级知识视频 skill」**，或把下载好的新版 zip 发给 Agent，Agent 会自动调用：
+直接在对话框说 **「升级知识视频 skill」**，或把下载好的新版 zip 上传给 Agent，Agent 会自动调用：
 ```bash
-# 方式 A：在线自动拉取最新 Release 纯 Skill 包
+# 方式 A：在线自动拉取最新 Release 纯 Skill 包（经 GitHub 302 重定向免限流）
 python3 scripts/generate_video.py upgrade
 
 # 方式 B：使用本地下载的 zip 离线升级（同时兼容纯 Skill 包与整仓 zip）
-python3 scripts/generate_video.py upgrade --from-zip /path/to/knowledge-video-skill-v0.4.0.zip
+python3 scripts/generate_video.py upgrade --from-zip /path/to/knowledge-video-skill-v0.5.3.zip
 ```
 `upgrade` 会自动整目录同步 `scripts/`（含所有 `.py` 模块）、`SKILL.md` 和 `.env.example`，清理旧版平铺的 `generate_video.py`，并**严格保留**你的 `.env`、`.kv_state*.json` 和 `outputs/`；升级后新开对话即可生效。
 
-*(注：若你当前是从 `v0.1.0` / `v0.2.0` / `v0.3.x` 首次升级到 `v0.4.0`，旧版脚本尚未内置 `upgrade` 命令，可先下载一次 `knowledge-video-skill-v0.4.0.zip`，保留原 `.env`、`.kv_state*.json`、`outputs/` 并替换 `SKILL.md` 与 `scripts/`；升级到 `v0.4.0` 后，后续所有版本均可一键 `upgrade`。)*
+*(注：若你当前是从 `v0.1.0` / `v0.2.0` / `v0.3.x` 首次升级到 `v0.4.0+`，旧版脚本尚未内置 `upgrade` 命令，可上传新版 `knowledge-video-skill-v0.5.3.zip` 并让 Agent 保留原 `.env`、`.kv_state*.json`、`outputs/` 替换 `SKILL.md`、`.env.example` 与 `scripts/`；升级后后续所有版本均可一键 `upgrade`。)*
 
 ### 场景 2：整仓使用（Git 克隆目录）
 ```bash
