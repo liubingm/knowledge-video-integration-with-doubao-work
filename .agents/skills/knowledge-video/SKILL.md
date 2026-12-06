@@ -18,6 +18,7 @@ description: >-
   - 默认 `volcengine`（或跟随 `.env` 中的 `KV_PROVIDER`），访问 `https://ark.cn-beijing.volces.com/api/v3`，状态与成片存于 `.kv_state.json`、`outputs/`。
   - 当用户明确要求使用 BytePlus / 海外版时，在所有命令（`check` / `start` / `status` / `reply` / `list`）上传递 `--provider byteplus`，访问 `https://ark.ap-southeast.bytepluses.com/api/v3`，状态与成片自动隔离到 `.kv_state.byteplus.json`、`outputs/byteplus/`。
 - 脚本需访问公网接口；若当前运行环境默认禁网，请允许该命令访问网络。
+- **附件直接透传（禁用本地读取/解析工具）**：使用本 Skill 处理本地 PDF、图片、视频附件时，**禁用 `read_file` / `view_file` 等通用文件读取工具，以及 `pdftotext`、Python、OCR 和图片/视频读取工具**去预览或抽取内容（详见第 1 步约定），直接通过 `--file` 交由服务端原生解析。
 - **所有命令的 stdout 均为严格 JSON**，核心字段为 `provider` 与 `status`：
   - `ready`：`check` 自检通过，环境就绪
   - `running`：服务端仍在执行（本轮等待窗口内未结束）
@@ -60,9 +61,9 @@ python3 scripts/generate_video.py start "<需求说明：写清各附件用途�
 # 附带已有公网 HTTPS 文件直链（加 --import-urls 可先经 Files API 转存）
 python3 scripts/generate_video.py start "<需求说明>" --url "https://example.com/facts.pdf"
 ```
-**材料格式与防重复解析约定**：
-- **禁止本地重复解析附件**：当用户提供本地 PDF、图片或视频并直接要求制作视频时，**直接透传用户的需求说明 + `--file <路径>`** 给 `start` / `reply`，**不要**先在本地调用 `pdftotext`、Python 或图片/视频读取工具抽取全文或改写长摘要——知识视频 Agent 服务端具备完整的多模态图文解析与逐页事实核验能力，本地重复解析会浪费时间/上下文，还可能漏掉 PDF 内嵌图表信息。
-- **仅以下例外情况才在本地读取文件**：① 用户明确要求先审阅/筛选章节、共创大纲确认后再做视频；② 用户提供 `.docx` / `.pptx` 需要先协助导出为 PDF；③ 用户提供 `.txt` / `.md` 纯文本需要读取正文写入需求文本。
+**材料格式与禁用本地读取约定**：
+- **禁用本地读取/重复解析附件**：当用户提供本地 PDF、图片或视频并直接要求制作视频时，**直接透传用户的需求说明 + `--file <路径>`** 给 `start` / `reply`；**禁用 `read_file` / `view_file` 等通用文件读取工具（即便只指定起止行号，部分宿主仍会将整份 PDF 二进制载入上下文，导致 token 预算溢出报错），也禁用 `pdftotext`、Python、OCR 及图片/视频读取工具**抽取全文或改写长摘要——知识视频 Agent 服务端已具备完整的多模态图文解析、原页渲染与逐页事实核验能力。
+- **仅以下例外情况才在本地处理文件**：① 用户明确要求先审阅/筛选章节、共创大纲确认后再做视频（处理大体积 PDF 时应避免直接用 `read_file` 加载整份二进制）；② 用户提供 `.docx` / `.pptx` 需要先协助导出为 PDF；③ 用户提供 `.txt` / `.md` 纯文本需要读取正文写入需求文本。
 - 支持 **PDF**（`document`）、**图片**（JPG/JPEG/PNG/GIF/WEBP/BMP/TIFF/ICO/ICNS/SGI/JP2/HEIC/HEIF）、**视频**（MP4/AVI/MOV，可用 `--video-fps 0.2~5` 指定抽帧率），单条消息最多 19 个附件（总计 ≤ 20 内容块）。
 - 传入参考图/参考视频时，把用户提到的用途（如「作为开场画面风格参考」「以附件 PDF 为唯一事实来源」）如实写入需求文本即可。
 - 如需单独预上传或查文件状态，可用 `python3 scripts/generate_video.py upload <本地路径 | --url ... | --file-id ...>`。
