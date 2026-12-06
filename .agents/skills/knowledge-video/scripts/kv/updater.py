@@ -6,6 +6,7 @@ Design guarantees:
 - Never touches user data (.env, .kv_state*.json, outputs/, or any custom user files).
 - Accepts both GitHub Release pure Skill zip (knowledge-video/SKILL.md) and full repo zip
   (repo-main/.agents/skills/knowledge-video/SKILL.md).
+- Resolves latest Release via GitHub 302 redirect first (avoids anonymous API 403 rate limits).
 - Pre-validates syntax with py_compile, creates a backup, verifies the upgraded CLI in a
   fresh subprocess, and rolls back automatically on any failure.
 """
@@ -22,7 +23,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -46,18 +49,15 @@ def is_inside_git_repo(skill_dir: Path) -> Optional[Path]:
 
 def find_skill_root(extracted_dir: Path) -> Path:
     """Locate the Skill root directory inside an extracted zip (pure Skill zip or full repo zip)."""
-    # 1. Direct root: SKILL.md + scripts/generate_video.py
     if (extracted_dir / "SKILL.md").is_file() and (extracted_dir / "scripts" / "generate_video.py").is_file():
         return extracted_dir
 
-    # 2. Single top-level folder (e.g. knowledge-video/ or repo-main/)
     candidates: List[Path] = []
     for skill_md in extracted_dir.rglob("SKILL.md"):
         parent = skill_md.parent
         if (parent / "scripts" / "generate_video.py").is_file():
             candidates.append(parent)
     if candidates:
-        # Prefer shortest path (pure skill package over nested copies)
         candidates.sort(key=lambda p: len(p.parts))
         return candidates[0]
 
@@ -114,8 +114,49 @@ def _copy_scripts_tree(src_scripts: Path, dst_scripts: Path) -> List[str]:
     return sorted(copied)
 
 
+def _download_url_to_file(url: str, dest: Path, timeout: float = 60.0) -> None:
+    dl_req = urllib.request.Request(url, headers={"User-Agent": f"knowledge-video-skill/{VERSION}"})
+    with urllib.request.urlopen(dl_req, timeout=timeout) as resp, dest.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _resolve_latest_tag_via_redirect(repo: str, timeout: float = 20.0) -> Optional[str]:
+    """
+    通过 github.com/<repo>/releases/latest 的 302 重定向解析最新 Release tag。
+    不消耗 api.github.com 匿名配额（共享出口 IP 不会遇到 403 限流）。
+    """
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    req = urllib.request.Request(
+        latest_url,
+        method="HEAD",
+        headers={"User-Agent": f"knowledge-video-skill/{VERSION}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+    except Exception:
+        return None
+
+    m = re.search(r"/releases/tag/([^/?#]+)$", urllib.parse.urlsplit(final_url).path)
+    return urllib.parse.unquote(m.group(1)) if m else None
+
+
 def fetch_latest_release_zip(repo: str, work_dir: Path) -> Tuple[Path, str, str]:
-    """Download the latest GitHub Release pure Skill zip (or fallback to zipball/main)."""
+    """Download the latest GitHub Release pure Skill zip (redirect first, API fallback, main.zip last resort)."""
+    zip_path = work_dir / "release.zip"
+
+    # 1. 免 API 限流：通过 releases/latest 302 重定向拿最新 tag，直接下载纯 Skill 包
+    tag_via_redirect = _resolve_latest_tag_via_redirect(repo)
+    if tag_via_redirect:
+        asset_url = f"https://github.com/{repo}/releases/download/{tag_via_redirect}/{SKILL_ASSET_PREFIX}{tag_via_redirect}.zip"
+        try:
+            _download_url_to_file(asset_url, zip_path)
+            return zip_path, "github_release_skill_zip", tag_via_redirect
+        except Exception:
+            # 该 tag 可能没有挂纯 Skill 资产，继续尝试 GitHub API 或回退
+            pass
+
+    # 2. GitHub Releases API（兼容自定义命名资产或 zipball）
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -123,13 +164,13 @@ def fetch_latest_release_zip(repo: str, work_dir: Path) -> Tuple[Path, str, str]
     }
     download_url = f"https://github.com/{repo}/archive/refs/heads/main.zip"
     source_kind = "github_main_zip"
-    tag_name = "main"
+    tag_name = tag_via_redirect or "main"
 
     try:
         req = urllib.request.Request(api_url, headers=headers)
         with urllib.request.urlopen(req, timeout=20) as resp:
             rel = json.loads(resp.read().decode("utf-8"))
-        tag_name = str(rel.get("tag_name") or "latest")
+        tag_name = str(rel.get("tag_name") or tag_name)
         assets = rel.get("assets") or []
         skill_asset = next(
             (
@@ -149,13 +190,11 @@ def fetch_latest_release_zip(repo: str, work_dir: Path) -> Tuple[Path, str, str]
             download_url = str(rel["zipball_url"])
             source_kind = "github_release_zipball"
     except Exception:
-        # Release API unavailable or no releases yet -> fallback to main.zip
-        pass
+        if tag_via_redirect:
+            download_url = f"https://github.com/{repo}/archive/refs/tags/{tag_via_redirect}.zip"
+            source_kind = "github_tag_zip"
 
-    zip_path = work_dir / "release.zip"
-    dl_req = urllib.request.Request(download_url, headers={"User-Agent": f"knowledge-video-skill/{VERSION}"})
-    with urllib.request.urlopen(dl_req, timeout=60) as resp, zip_path.open("wb") as out:
-        shutil.copyfileobj(resp, out)
+    _download_url_to_file(download_url, zip_path)
     return zip_path, source_kind, tag_name
 
 
@@ -171,12 +210,15 @@ def _list_preserved_user_files(target_dir: Path) -> List[str]:
 
 
 def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """安全解压压缩包：严格防御 Zip Slip（含同前缀目录名绕过与绝对路径）。"""
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:
         for member in zf.infolist():
             member_path = (dest_dir / member.filename).resolve()
-            if not str(member_path).startswith(str(dest_resolved)):
-                raise RuntimeError(f"检测到不安全的压缩包路径：{member.filename}")
+            try:
+                member_path.relative_to(dest_resolved)
+            except ValueError as exc:
+                raise RuntimeError(f"检测到不安全的压缩包路径：{member.filename}") from exc
         zf.extractall(dest_dir)
 
 
@@ -216,7 +258,7 @@ def upgrade_skill(
                 f"当前 Skill 位于 Git 仓库（{git_root}）内，请直接使用 `git pull` 升级；"
                 "若确认要覆写文件，可附加 --force。"
             ),
-            "conclusion": f"当前处于 Git 仓库中，建议直接运行 `git pull` 完成升级。",
+            "conclusion": "当前处于 Git 仓库中，建议直接运行 `git pull` 完成升级。",
         }
 
     with tempfile.TemporaryDirectory(prefix="kv_upgrade_") as tmp_str:
@@ -252,7 +294,9 @@ def upgrade_skill(
                 "conclusion": f"预演通过：将从 v{VERSION} 升级至 v{new_version}，共 {len(validated_py)} 个脚本文件，用户配置与历史数据保持不变。",
             }
 
-        backup_dir = target_dir / f".kv_upgrade_backup_{int(time.time())}"
+        run_suffix = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        backup_dir = target_dir / f".kv_upgrade_backup_{run_suffix}"
+        staged_scripts = target_dir / f".scripts_staging_{run_suffix}"
         backup_dir.mkdir(parents=True, exist_ok=True)
         updated_files: List[str] = []
         removed_legacy: List[str] = []
@@ -268,7 +312,6 @@ def upgrade_skill(
                     shutil.copy2(ef, backup_dir / fname)
 
             # 2. Replace scripts/ atomically via staging directory
-            staged_scripts = target_dir / f".scripts_staging_{int(time.time())}"
             if staged_scripts.exists():
                 shutil.rmtree(staged_scripts)
             updated_files.extend(_copy_scripts_tree(src_root / "scripts", staged_scripts))
@@ -303,9 +346,11 @@ def upgrade_skill(
 
         except Exception as exc:
             _restore_backup(target_dir, backup_dir)
+            shutil.rmtree(staged_scripts, ignore_errors=True)
             shutil.rmtree(backup_dir, ignore_errors=True)
             raise RuntimeError(f"升级失败并已自动回滚：{exc}") from exc
 
+        shutil.rmtree(staged_scripts, ignore_errors=True)
         shutil.rmtree(backup_dir, ignore_errors=True)
 
         return {

@@ -20,6 +20,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
 
       - name: Determine release tag
         id: meta

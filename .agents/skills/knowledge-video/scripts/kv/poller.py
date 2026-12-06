@@ -1,11 +1,14 @@
-"""Adaptive session poller, signed-URL deduplication, and media downloader."""
+"""Adaptive session poller, signed-URL deduplication, and atomic media downloader."""
 
 from __future__ import annotations
 
+import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -64,18 +67,43 @@ def classify_urls(urls: List[str]) -> Tuple[List[str], List[str]]:
     return videos, images
 
 
-def download_file(url: str, output_path: Path) -> int:
+def download_file(url: str, output_path: Path, max_retries: int = 3) -> int:
+    """带重试与原子落盘的文件下载，避免中途断网留下损坏的半截媒体文件。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, method="GET")
-    total_bytes = 0
-    with urllib.request.urlopen(req, timeout=120) as resp, output_path.open("wb") as f:
-        while True:
-            chunk = resp.read(1024 * 256)
-            if not chunk:
-                break
-            f.write(chunk)
-            total_bytes += len(chunk)
-    return total_bytes
+    backoff = 2.0
+
+    for attempt in range(1, max(1, max_retries) + 1):
+        tmp_path = output_path.parent / f".{output_path.name}.{uuid.uuid4().hex[:6]}.part"
+        total_bytes = 0
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, tmp_path.open("wb") as f:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    total_bytes += len(chunk)
+            os.replace(str(tmp_path), str(output_path))
+            return total_bytes
+        except urllib.error.HTTPError as e:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if e.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 16.0)
+                continue
+            raise
+        except (urllib.error.URLError, OSError):
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if attempt < max_retries:
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 16.0)
+                continue
+            raise
+
+    raise RuntimeError(f"下载文件超过最大重试次数：{output_path.name}")
 
 
 def poll_session(
@@ -95,7 +123,7 @@ def poll_session(
     自适应轮询会话：
     - 出现 retries_exhausted 或 failed/terminated -> status="failed"（立刻退出）
     - 出现新的视频链接并完成下载 -> status="completed"（立刻退出）
-    - 会话变为 idle 且有新增回复（且无未替换的内部路径）-> status="waiting_user"（立刻退出）
+    - 会话变为 idle 且已有 Agent 回复（且无未替换的内部路径）-> status="waiting_user"（立刻退出）
     - 运行中（即使收到普通进度消息）也不提前退出，等满窗口后汇总返回，并按 120s->300s->600s 阶梯退避
     """
     rec = get_session_record(state, session_id)
@@ -108,6 +136,10 @@ def poll_session(
     pending_internal: Set[str] = set(rec.get("pending_internal_ids", []))
     downloaded_videos: Dict[str, str] = rec.setdefault("downloaded_video_urls", {})
     downloaded_images: Dict[str, str] = rec.setdefault("downloaded_image_urls", {})
+
+    # 兼容历史版本中带签名参数的 key，统一归一化到无查询参数的稳定 key 集合
+    downloaded_video_keys: Set[str] = {strip_url_query(u) for u in downloaded_videos}
+    downloaded_image_keys: Set[str] = {strip_url_query(u) for u in downloaded_images}
 
     new_messages: List[Dict[str, str]] = []
     new_video_paths: List[str] = []
@@ -144,11 +176,12 @@ def poll_session(
             ts = ev.get("processed_at", "")
 
             if ev_type == "session.status_idle":
-                stop_type = (ev.get("stop_reason") or {}).get("type")
-                if stop_type == "retries_exhausted" and ev_id not in seen_events:
+                stop_type = str((ev.get("stop_reason") or {}).get("type") or "")
+                if ev_id and ev_id not in seen_events:
                     seen_events[ev_id] = {"type": ev_type, "processed_at": ts, "text": stop_type}
-                    error_detail = f"本轮执行失败 (stop_reason={stop_type}, event_id={ev_id})"
-                    final_status = "failed"
+                    if stop_type == "retries_exhausted":
+                        error_detail = f"本轮执行失败 (stop_reason={stop_type}, event_id={ev_id})"
+                        final_status = "failed"
                 continue
 
             if ev_type != "agent.message":
@@ -169,31 +202,36 @@ def poll_session(
             if v_urls:
                 pending_internal.discard(ev_id)
                 for vu in v_urls:
-                    if strip_url_query(vu) not in {strip_url_query(u) for u in downloaded_videos}:
+                    v_key = strip_url_query(vu)
+                    if v_key not in downloaded_video_keys:
                         new_video_urls.append(vu)
                         if not no_download:
                             if output_override and len(new_video_paths) == 0:
                                 target = Path(output_override)
                             else:
-                                idx = len(downloaded_videos) + 1
-                                target = output_dir / f"{session_id}_v{idx}.mp4"
+                                v_ext = Path(urllib.parse.urlsplit(vu).path).suffix.lower() or ".mp4"
+                                idx = len(downloaded_video_keys) + 1
+                                target = output_dir / f"{session_id}_v{idx}{v_ext}"
                             download_file(vu, target)
-                            downloaded_videos[vu] = str(target.resolve())
+                            downloaded_videos[v_key] = str(target.resolve())
                             new_video_paths.append(str(target.resolve()))
                         else:
-                            downloaded_videos[vu] = ""
+                            downloaded_videos[v_key] = ""
+                        downloaded_video_keys.add(v_key)
             elif "/mnt/session/outputs/" in text:
                 pending_internal.add(ev_id)
 
             if i_urls and not no_download:
                 for iu in i_urls:
-                    if strip_url_query(iu) not in {strip_url_query(u) for u in downloaded_images}:
+                    i_key = strip_url_query(iu)
+                    if i_key not in downloaded_image_keys:
                         ext = Path(urllib.parse.urlsplit(iu).path).suffix.lower() or ".png"
-                        idx = len(downloaded_images) + 1
+                        idx = len(downloaded_image_keys) + 1
                         img_target = output_dir / session_id / "previews" / f"preview_{idx}{ext}"
                         try:
                             download_file(iu, img_target)
-                            downloaded_images[iu] = str(img_target.resolve())
+                            downloaded_images[i_key] = str(img_target.resolve())
+                            downloaded_image_keys.add(i_key)
                             new_image_paths.append(str(img_target.resolve()))
                         except Exception:
                             # 预览图下载失败不中断主流程
@@ -216,10 +254,11 @@ def poll_session(
             final_status = "completed"
             break
 
+        has_agent_message = any(v.get("type") == "agent.message" for v in seen_events.values())
         if remote_status == "idle" and not pending_internal:
             if expect_new_turn and not new_messages and time.monotonic() < turn_grace_deadline:
                 pass
-            elif seen_events:
+            elif has_agent_message:
                 final_status = "waiting_user"
                 break
 

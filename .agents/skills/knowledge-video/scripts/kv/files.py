@@ -13,10 +13,10 @@ import mimetypes
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .client import ArkKnowledgeVideoClient
-from .config import now_iso
+from .config import key_fingerprint, now_iso
 from .state import save_state
 
 
@@ -223,14 +223,37 @@ def upload_local_file(
     sha256 = compute_file_sha256(resolved)
 
     cache: Dict[str, Dict[str, Any]] = state.setdefault("uploaded_files", {})
+    # 顺手清理已过期的历史上传缓存，防止 .kv_state*.json 长期膨胀
+    now_ts = int(time.time())
+    expired_keys = [
+        k
+        for k, v in list(cache.items())
+        if isinstance(v, dict) and isinstance(v.get("expire_at"), (int, float)) and v["expire_at"] < now_ts - 60
+    ]
+    for k in expired_keys:
+        cache.pop(k, None)
+
+    api_key = getattr(client, "api_key", "")
+    base_url = getattr(client, "base_url", "")
+    key_fp = key_fingerprint(api_key) if api_key else ""
+
     if use_cache and sha256 in cache:
         cached_rec = cache[sha256]
         cached_id = str(cached_rec.get("file_id") or "")
-        if cached_id:
+        cached_fp = str(cached_rec.get("key_fingerprint") or "")
+        cached_base = str(cached_rec.get("base_url") or "")
+        same_scope = (not cached_fp or not key_fp or cached_fp == key_fp) and (
+            not cached_base or not base_url or cached_base == base_url
+        )
+        if cached_id and same_scope:
             try:
                 detail, req_id = client.get_file(cached_id)
                 download_url = str(detail.get("download_url") or "").strip()
                 if detail.get("status") == "active" and download_url:
+                    if key_fp and not cached_fp:
+                        cached_rec["key_fingerprint"] = key_fp
+                        cached_rec["base_url"] = base_url
+                        save_state(state_file, state)
                     return {
                         "file_id": cached_id,
                         "filename": detail.get("filename") or resolved.name,
@@ -245,8 +268,8 @@ def upload_local_file(
                         "request_id": req_id,
                     }
             except Exception:
-                # 缓存文件已过期或被删除，回退重新上传
-                pass
+                # 缓存文件已过期或不属于当前账号，移除失效项并重新上传
+                cache.pop(sha256, None)
 
     upload_resp, upload_req_id = client.upload_file(
         file_path=resolved,
@@ -275,6 +298,8 @@ def upload_local_file(
         "block_type": block_type,
         "bytes": detail.get("bytes", size),
         "expire_at": detail.get("expire_at"),
+        "key_fingerprint": key_fp,
+        "base_url": base_url,
         "uploaded_at": now_iso(),
     }
     save_state(state_file, state)
@@ -375,6 +400,7 @@ def validate_message_inputs(
     import_urls: bool = False,
     expire_days: Optional[int] = None,
     video_fps: Optional[float] = None,
+    doc_title: Optional[Union[str, List[str]]] = None,
 ) -> None:
     """在发起任何网络上传或创建会话前，先完成全部本地参数与文件合法性校验。"""
     cleaned_text = text.strip()
@@ -396,18 +422,29 @@ def validate_message_inputs(
             f"当前传入了 {total} 个附件。"
         )
 
+    doc_count = 0
     for raw_path in file_list:
         p = Path(raw_path).expanduser().resolve()
         if not p.is_file():
             raise RuntimeError(f"未找到本地文件：{p}")
         if p.stat().st_size <= 0:
             raise RuntimeError(f"本地文件为空，无法上传：{p}")
-        detect_block_type(str(p), mime_type=guess_mime_type(p))
+        if detect_block_type(str(p), mime_type=guess_mime_type(p)) == "document":
+            doc_count += 1
 
     for raw_url in url_list:
         cleaned = validate_https_url(raw_url)
         if not import_urls:
-            detect_block_type(cleaned)
+            if detect_block_type(cleaned) == "document":
+                doc_count += 1
+
+    if not import_urls:
+        doc_titles = [doc_title] if isinstance(doc_title, str) and doc_title else [t for t in (doc_title or []) if t] if not isinstance(doc_title, str) else []
+        if doc_titles and doc_count > 0 and len(doc_titles) != doc_count:
+            raise RuntimeError(
+                f"--doc-title 数量（{len(doc_titles)}）与 PDF 文档附件数量（{doc_count}）不一致；"
+                "传入多个 PDF 时请按顺序为每个 PDF 各传一次 --doc-title，或省略该参数。"
+            )
 
 
 def prepare_attachments(
@@ -498,7 +535,7 @@ def prepare_attachments(
 def build_user_content_blocks(
     text: str,
     attachments: Optional[List[Dict[str, Any]]] = None,
-    doc_title: Optional[str] = None,
+    doc_title: Optional[Union[str, List[str]]] = None,
     doc_context: Optional[str] = None,
     video_fps: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
@@ -523,8 +560,20 @@ def build_user_content_blocks(
             f"单条消息内容块总数不能超过 {MAX_CONTENT_BLOCKS}（当前 {1 + len(atts)} 个）。"
         )
 
-    blocks: List[Dict[str, Any]] = [{"type": "text", "text": cleaned_text}]
+    if isinstance(doc_title, str):
+        doc_titles: List[str] = [doc_title] if doc_title else []
+    else:
+        doc_titles = [t for t in (doc_title or []) if t]
+
     doc_count = sum(1 for a in atts if a["block_type"] == "document")
+    if doc_titles and doc_count > 0 and len(doc_titles) != doc_count:
+        raise RuntimeError(
+            f"--doc-title 数量（{len(doc_titles)}）与 PDF 文档附件数量（{doc_count}）不一致；"
+            "传入多个 PDF 时请按顺序为每个 PDF 各传一次 --doc-title，或省略该参数。"
+        )
+
+    blocks: List[Dict[str, Any]] = [{"type": "text", "text": cleaned_text}]
+    doc_idx = 0
 
     for att in atts:
         btype = att["block_type"]
@@ -535,7 +584,8 @@ def build_user_content_blocks(
 
         block: Dict[str, Any] = {"type": btype, "source": source}
         if btype == "document":
-            title = att.get("title") or (doc_title if doc_count == 1 and doc_title else None)
+            title = att.get("title") or (doc_titles[doc_idx] if doc_idx < len(doc_titles) else None)
+            doc_idx += 1
             context = att.get("context") or doc_context
             if title:
                 block["title"] = title

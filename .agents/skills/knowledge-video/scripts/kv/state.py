@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -13,13 +15,29 @@ def load_state(state_file: Path) -> Dict[str, Any]:
     if not state_file.is_file():
         return {"latest_session_id": None, "sessions": {}}
     try:
-        return json.loads(state_file.read_text(encoding="utf-8"))
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
     except Exception:
-        return {"latest_session_id": None, "sessions": {}}
+        pass
+    return {"latest_session_id": None, "sessions": {}}
 
 
 def save_state(state_file: Path, state: Dict[str, Any]) -> None:
-    state_file.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    """原子写入状态文件，避免进程中途中断导致 .kv_state*.json 损坏。"""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = state_file.parent / f".{state_file.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    payload = json.dumps(state, ensure_ascii=False, indent=2)
+    try:
+        tmp_file.write_text(payload, encoding="utf-8")
+        os.replace(str(tmp_file), str(state_file))
+    except Exception:
+        try:
+            if tmp_file.exists():
+                tmp_file.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def get_session_record(state: Dict[str, Any], session_id: str, title: str = "") -> Dict[str, Any]:

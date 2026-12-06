@@ -15,7 +15,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / ".agents" / "skills" / "k
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from kv.client import ArkKnowledgeVideoClient, build_multipart_segments  # noqa: E402
+from kv.client import ArkKnowledgeVideoClient, _open_http_connection, build_multipart_segments  # noqa: E402
 from kv.files import (  # noqa: E402
     build_user_content_blocks,
     compute_expire_at,
@@ -321,6 +321,71 @@ class TestFilesUploadFlowAndStreaming(unittest.TestCase):
         self.assertIn(b"--B123\r\n", full)
         self.assertIn(b"https://a.com/x.pdf", full)
         self.assertTrue(full.endswith(b"--B123--\r\n"))
+
+    def test_cache_isolated_by_key_and_prunes_expired(self) -> None:
+        client_a = FakeFilesClient(statuses=[("active", "https://tos.example.com/a.pdf?sig=1")])
+        client_a.api_key = "key-account-A"  # type: ignore[attr-defined]
+        client_a.base_url = "https://ark.cn-beijing.volces.com/api/v3"  # type: ignore[attr-defined]
+        state: Dict[str, Any] = {
+            "sessions": {},
+            "uploaded_files": {
+                "deadbeef": {"file_id": "file-expired", "expire_at": 1000},
+            },
+        }
+        info_a = upload_local_file(
+            client=client_a,  # type: ignore[arg-type]
+            state=state,
+            state_file=self.state_file,
+            file_path=self.sample_pdf,
+            poll_interval=0.01,
+        )
+        self.assertFalse(info_a["cached"])
+        self.assertNotIn("deadbeef", state["uploaded_files"])
+
+        # Different API key must NOT reuse key-account-A's cached file_id
+        client_b = FakeFilesClient(statuses=[("active", "https://tos.example.com/b.pdf?sig=2")])
+        client_b.api_key = "key-account-B"  # type: ignore[attr-defined]
+        client_b.base_url = "https://ark.cn-beijing.volces.com/api/v3"  # type: ignore[attr-defined]
+        info_b = upload_local_file(
+            client=client_b,  # type: ignore[arg-type]
+            state=state,
+            state_file=self.state_file,
+            file_path=self.sample_pdf,
+            poll_interval=0.01,
+        )
+        self.assertFalse(info_b["cached"])
+        self.assertEqual(len(client_b.upload_calls), 1)
+
+    def test_multi_pdf_doc_titles_mapping_and_mismatch_error(self) -> None:
+        two_pdfs = [
+            {"block_type": "document", "url": "https://example.com/1.pdf"},
+            {"block_type": "document", "url": "https://example.com/2.pdf"},
+        ]
+        blocks = build_user_content_blocks("compare", attachments=two_pdfs, doc_title=["文档一", "文档二"])
+        self.assertEqual(blocks[1]["title"], "文档一")
+        self.assertEqual(blocks[2]["title"], "文档二")
+
+        with self.assertRaisesRegex(RuntimeError, "--doc-title 数量"):
+            build_user_content_blocks("compare", attachments=two_pdfs, doc_title=["只有一个标题"])
+
+    def test_proxy_basic_auth_and_socks_rejection(self) -> None:
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit("https://ark.cn-beijing.volces.com/api/v3/files")
+        with mock.patch("urllib.request.getproxies", return_value={"https": "socks5://127.0.0.1:1080"}), mock.patch(
+            "urllib.request.proxy_bypass", return_value=False
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SOCKS"):
+                _open_http_connection(parsed, timeout=10)
+
+        with mock.patch(
+            "urllib.request.getproxies", return_value={"https": "http://alice:s3cr3t@proxy.local:8080"}
+        ), mock.patch("urllib.request.proxy_bypass", return_value=False):
+            conn = _open_http_connection(parsed, timeout=10)
+            self.assertEqual(conn._tunnel_host, "ark.cn-beijing.volces.com")
+            self.assertEqual(conn._tunnel_port, 443)
+            self.assertIn("Proxy-Authorization", conn._tunnel_headers)
+            self.assertTrue(conn._tunnel_headers["Proxy-Authorization"].startswith("Basic "))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -46,9 +47,20 @@ def _open_http_connection(
     proxy_url = proxies.get(scheme) or proxies.get("all")
     if proxy_url and not urllib.request.proxy_bypass(host):
         p = urllib.parse.urlsplit(proxy_url)
+        p_scheme = p.scheme.lower()
+        if p_scheme.startswith("socks"):
+            raise RuntimeError(
+                f"当前文件上传客户端使用纯标准库 http.client，暂不支持 SOCKS 代理（{proxy_url}）；"
+                "请改用 HTTP/HTTPS 代理或设置 NO_PROXY 绕过。"
+            )
         p_host = p.hostname
-        p_port = p.port or (443 if p.scheme == "https" else 80)
+        p_port = p.port or (443 if p_scheme == "https" else 80)
         if p_host:
+            tunnel_headers: Optional[Dict[str, str]] = None
+            if p.username is not None or p.password is not None:
+                raw_cred = f"{urllib.parse.unquote(p.username or '')}:{urllib.parse.unquote(p.password or '')}"
+                b64_cred = base64.b64encode(raw_cred.encode("utf-8")).decode("ascii")
+                tunnel_headers = {"Proxy-Authorization": f"Basic {b64_cred}"}
             if scheme == "https":
                 conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                     p_host,
@@ -56,7 +68,7 @@ def _open_http_connection(
                     timeout=timeout,
                     context=ssl.create_default_context(),
                 )
-                conn.set_tunnel(host, port)
+                conn.set_tunnel(host, port, headers=tunnel_headers)
                 return conn
             return http.client.HTTPConnection(p_host, p_port, timeout=timeout)
 
@@ -344,37 +356,49 @@ class ArkKnowledgeVideoClient:
             raise ValueError(f"unknown probe kind: {kind}")
 
         url = f"{self.base_url}{path}"
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            method="POST",
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return {"result": "granted", "http": resp.status, "request_id": resp.headers.get("X-Request-Id", "")}
-        except urllib.error.HTTPError as e:
-            req_id = e.headers.get("X-Request-Id", "")
-            code = ""
+        backoff = 1.5
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            )
             try:
-                code = (json.loads(e.read().decode("utf-8", errors="replace") or "{}").get("error") or {}).get(
-                    "code", ""
-                )
-            except Exception:
-                pass
-            if e.code == 400:
-                result = "granted"
-            elif e.code == 403:
-                result = "key_not_authorized"
-            elif e.code == 404:
-                result = "not_activated"
-            elif e.code == 401:
-                result = "auth_failed"
-            else:
-                result = "unknown"
-            return {"result": result, "http": e.code, "code": code, "request_id": req_id}
-        except urllib.error.URLError as e:
-            return {"result": "network_error", "error": str(e)}
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return {"result": "granted", "http": resp.status, "request_id": resp.headers.get("X-Request-Id", "")}
+            except urllib.error.HTTPError as e:
+                req_id = e.headers.get("X-Request-Id", "")
+                code = ""
+                try:
+                    code = (json.loads(e.read().decode("utf-8", errors="replace") or "{}").get("error") or {}).get(
+                        "code", ""
+                    )
+                except Exception:
+                    pass
+                if e.code in (429, 503) and attempt < max_attempts:
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 8.0)
+                    continue
+                if e.code == 400:
+                    result = "granted"
+                elif e.code == 403:
+                    result = "key_not_authorized"
+                elif e.code == 404:
+                    result = "not_activated"
+                elif e.code == 401:
+                    result = "auth_failed"
+                else:
+                    result = "unknown"
+                return {"result": result, "http": e.code, "code": code, "request_id": req_id}
+            except urllib.error.URLError as e:
+                if attempt < max_attempts:
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 8.0)
+                    continue
+                return {"result": "network_error", "error": str(e)}
+        return {"result": "unknown", "http": 0, "code": "", "request_id": ""}
 
     def create_session(self, title: str, vault_ids: Optional[List[str]] = None) -> Tuple[str, str]:
         job_id = f"kv-{uuid.uuid4().hex[:12]}"

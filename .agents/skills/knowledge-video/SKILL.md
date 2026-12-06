@@ -16,7 +16,7 @@ description: >-
   - 在完整仓库模式下（`.agents/skills/knowledge-video/`），脚本自动复用仓库根目录的 `.env`、`.kv_state*.json` 和 `outputs/`。
 - **服务商选择（`--provider`）**：
   - 默认 `volcengine`（或跟随 `.env` 中的 `KV_PROVIDER`），访问 `https://ark.cn-beijing.volces.com/api/v3`，状态与成片存于 `.kv_state.json`、`outputs/`。
-  - 当用户明确要求使用 BytePlus / 海外版时，在所有命令（`check` / `start` / `status` / `reply` / `list`）上传递 `--provider byteplus`，访问 `https://ark.ap-southeast.bytepluses.com/api/v3`，状态与成片自动隔离到 `.kv_state.byteplus.json`、`outputs/byteplus/`。
+  - 当用户明确要求使用 BytePlus / 海外版时，在所有命令（`check` / `upload` / `start` / `status` / `reply` / `list`）上传递 `--provider byteplus`，访问 `https://ark.ap-southeast.bytepluses.com/api/v3`，状态与成片自动隔离到 `.kv_state.byteplus.json`、`outputs/byteplus/`。
 - 脚本需访问公网接口；若当前运行环境默认禁网，请允许该命令访问网络。
 - **附件直接透传（禁用本地读取/解析工具）**：使用本 Skill 处理本地 PDF、图片、视频附件时，**禁用 `read_file` / `view_file` 等通用文件读取工具，以及 `pdftotext`、Python、OCR 和图片/视频读取工具**去预览或抽取内容（详见第 1 步约定），直接通过 `--file` 交由服务端原生解析。
 - **所有命令的 stdout 均为严格 JSON**，核心字段为 `provider` 与 `status`：
@@ -26,7 +26,7 @@ description: >-
   - `completed`：已产出新版 MP4 并自动下载到本地 `video_paths`
   - `failed`：执行失败，查看 `error` 与 `checks` 字段
 
-## 标准执行流程（0–4 步）
+## 标准执行流程（0–5 步）
 
 ### 0. 安装完成 / 新环境 / 更换 API Key 后的必做自检（门禁）
 首次安装本 Skill、更换运行环境或更新 API Key 后，**必须先运行自检**：

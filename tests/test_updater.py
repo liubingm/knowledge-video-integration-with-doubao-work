@@ -9,13 +9,15 @@ import unittest
 import zipfile
 from pathlib import Path
 
+from unittest import mock
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_SRC = REPO_ROOT / ".agents" / "skills" / "knowledge-video"
 SCRIPTS_DIR = SKILL_SRC / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from kv.updater import upgrade_skill  # noqa: E402
+from kv.updater import _safe_extract_zip, fetch_latest_release_zip, upgrade_skill  # noqa: E402
 
 
 def _build_zip(src_root: Path, zip_path: Path, prefix: str, extra_files: dict[str, str] | None = None) -> None:
@@ -101,6 +103,36 @@ class TestSkillUpdater(unittest.TestCase):
         # Old files remain intact
         self.assertEqual((target / "SKILL.md").read_text(encoding="utf-8"), "# old skill\n")
         self.assertEqual((target / ".env").read_text(encoding="utf-8"), "ARK_API_KEY=secret-keep-me\n")
+
+    def test_zip_slip_sibling_prefix_rejected(self) -> None:
+        extract_dir = self.tmp / "extracted"
+        extract_dir.mkdir()
+        evil_zip = self.tmp / "evil.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../extracted_evil/pwn.txt", "boom")
+
+        with self.assertRaisesRegex(RuntimeError, "不安全的压缩包路径"):
+            _safe_extract_zip(evil_zip, extract_dir)
+        self.assertFalse((self.tmp / "extracted_evil").exists())
+
+    def test_fetch_latest_release_prefers_redirect_without_api(self) -> None:
+        downloaded_urls = []
+
+        def fake_dl(url: str, dest: Path, timeout: float = 60.0) -> None:
+            downloaded_urls.append(url)
+            dest.write_bytes(b"zip-bytes")
+
+        with mock.patch("kv.updater._resolve_latest_tag_via_redirect", return_value="v0.5.3"), mock.patch(
+            "kv.updater._download_url_to_file", side_effect=fake_dl
+        ):
+            zp, kind, tag = fetch_latest_release_zip("owner/repo", self.tmp)
+            self.assertTrue(zp.is_file())
+            self.assertEqual(kind, "github_release_skill_zip")
+            self.assertEqual(tag, "v0.5.3")
+            self.assertEqual(
+                downloaded_urls,
+                ["https://github.com/owner/repo/releases/download/v0.5.3/knowledge-video-skill-v0.5.3.zip"],
+            )
 
 
 if __name__ == "__main__":

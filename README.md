@@ -183,6 +183,17 @@ python3 "$CLI" list --provider byteplus
 
 ## 版本记录
 
+### v0.5.3（稳定性与安全加固）
+
+**版本更新说明**：
+- **安全与升级链路加固（`updater.py`）**：修复 Zip Slip 路径校验同前缀绕过漏洞（改用 `Path.relative_to`）；在线 `upgrade` 优先通过 `github.com/<repo>/releases/latest` 302 重定向解析最新 tag 并下载纯 Skill 包，避免共享出口 IP 触发匿名 `api.github.com` 403 限流；临时目录命名加随机后缀并在回滚时同步清理 staging 目录。
+- **状态与媒体落盘原子化（`state.py` / `poller.py`）**：`.kv_state*.json` 与成片/预览图下载均改为先写临时文件再 `os.replace()` 原子落盘，下载增加瞬时网络重试；修复普通 `session.status_idle` 未入 `seen_events` 导致轮询多余翻页的问题；归一化下载映射 key 并按真实视频扩展名落盘。
+- **边界与工程优化（`client.py` / `files.py` / `generate_video.py` / CI / `SKILL.md`）**：
+  - `client.py` 支持带 Basic Auth 鉴权的 HTTP 代理并显式拦截 SOCKS 代理，`probe_model_access` 增加 429/503 重试；
+  - `files.py` 按 `key_fingerprint` + `base_url` 隔离上传缓存并自动清理过期缓存，支持多 PDF 重复传 `--doc-title`（数量不匹配时明确报错）；
+  - `start` 在 `create_session` 后立即持久化 `session_id`，异常时在 JSON 中回传已建会话 ID；
+  - GitHub Actions 发包前自动执行全量单元测试并修复 `workflow_dispatch` 检出指定 `tag` 的问题；补全 `SKILL.md` 命令列表与步骤编号。
+
 ### v0.5.2（明确禁用 `read_file` 等本地文件读取工具预览 PDF/媒体附件）
 
 **版本更新说明**：

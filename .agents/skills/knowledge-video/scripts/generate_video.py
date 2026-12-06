@@ -28,10 +28,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from kv import GITHUB_REPO, VERSION  # noqa: E402
-from kv.client import ArkKnowledgeVideoClient, make_client  # noqa: E402
+from kv.client import make_client  # noqa: E402
 from kv.config import (  # noqa: E402
     APP_DIR,
-    DEFAULT_BASE_URL,
     DEFAULT_PROVIDER,
     PROVIDERS,
     SKILL_DIR,
@@ -47,15 +46,7 @@ from kv.files import (  # noqa: E402
     upload_local_file,
     validate_message_inputs,
 )
-from kv.poller import (  # noqa: E402
-    classify_urls,
-    download_file,
-    extract_all_https_urls,
-    extract_event_text,
-    normalize_event_text,
-    poll_session,
-    strip_url_query,
-)
+from kv.poller import poll_session  # noqa: E402
 from kv.preflight import needs_preflight, run_preflight_check  # noqa: E402
 from kv.state import get_session_record, load_state, resolve_session_id, save_state  # noqa: E402
 from kv.updater import upgrade_skill  # noqa: E402
@@ -93,10 +84,16 @@ def add_attachment_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="将 --url 传入的外部链接先通过 Files API 转存导入后再填入 source.url",
     )
-    p.add_argument("--doc-title", help="PDF document 块的可选标题（单 PDF 附件时生效）")
+    p.add_argument(
+        "--doc-title",
+        action="append",
+        dest="doc_titles",
+        help="PDF document 块的可选标题（多个 PDF 时按顺序各传一次）",
+    )
     p.add_argument("--doc-context", help="PDF document 块的可选用途说明（如「作为讲解内容依据」）")
     p.add_argument("--video-fps", type=float, help="参考视频可选抽帧率（范围 0.2–5）")
     p.add_argument("--file-expire-days", type=int, help="Files API 文件保留天数（1–30 天，默认 7 天）")
+    p.add_argument("--file-poll-interval", type=float, default=2.0, help="等待文件变为 active 的轮询间隔秒数（默认 2s）")
     p.add_argument("--file-timeout", type=float, default=600.0, help="等待文件变为 active 的最大秒数（默认 600s）")
     p.add_argument("--no-file-cache", action="store_true", help="忽略本地文件上传缓存，强制重新上传")
 
@@ -181,6 +178,7 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     provider = DEFAULT_PROVIDER
+    created_session_id: Any = None
 
     try:
         if args.command == "version":
@@ -282,6 +280,7 @@ def main() -> int:
                 import_urls=args.import_urls,
                 expire_days=args.file_expire_days,
                 video_fps=args.video_fps,
+                doc_title=args.doc_titles,
             )
             client = make_client(provider)
             attachments = prepare_attachments(
@@ -292,19 +291,23 @@ def main() -> int:
                 urls=args.urls,
                 import_urls=args.import_urls,
                 expire_days=args.file_expire_days,
+                poll_interval=args.file_poll_interval,
                 timeout=args.file_timeout,
                 use_cache=not args.no_file_cache,
             )
             content_blocks = build_user_content_blocks(
                 text=args.prompt,
                 attachments=attachments,
-                doc_title=args.doc_title,
+                doc_title=args.doc_titles,
                 doc_context=args.doc_context,
                 video_fps=args.video_fps,
             )
             title = args.title or args.prompt.strip()[:40]
             sid, req_id = client.create_session(title=title, vault_ids=args.vault_ids)
+            created_session_id = sid
             get_session_record(state, sid, title=title)
+            state["latest_session_id"] = sid
+            save_state(state_file, state)
             evt_id, evt_req_id = client.submit_user_message(sid, content_blocks)
             result = poll_session(
                 client=client,
@@ -338,6 +341,7 @@ def main() -> int:
                 import_urls=args.import_urls,
                 expire_days=args.file_expire_days,
                 video_fps=args.video_fps,
+                doc_title=args.doc_titles,
             )
             attachments = prepare_attachments(
                 client=client,
@@ -347,13 +351,14 @@ def main() -> int:
                 urls=args.urls,
                 import_urls=args.import_urls,
                 expire_days=args.file_expire_days,
+                poll_interval=args.file_poll_interval,
                 timeout=args.file_timeout,
                 use_cache=not args.no_file_cache,
             )
             content_blocks = build_user_content_blocks(
                 text=args.message,
                 attachments=attachments,
-                doc_title=args.doc_title,
+                doc_title=args.doc_titles,
                 doc_context=args.doc_context,
                 video_fps=args.video_fps,
             )
@@ -397,7 +402,16 @@ def main() -> int:
             return 0 if result["ok"] else 2
 
     except Exception as exc:
-        emit_json({"ok": False, "version": VERSION, "provider": provider, "status": "failed", "error": str(exc)})
+        err_out: Dict[str, Any] = {
+            "ok": False,
+            "version": VERSION,
+            "provider": provider,
+            "status": "failed",
+            "error": str(exc),
+        }
+        if created_session_id:
+            err_out["session_id"] = created_session_id
+        emit_json(err_out)
         return 1
 
     return 0
