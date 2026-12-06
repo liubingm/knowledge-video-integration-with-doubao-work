@@ -60,10 +60,11 @@ python3 scripts/generate_video.py start "<需求说明：写清各附件用途�
 # 附带已有公网 HTTPS 文件直链（加 --import-urls 可先经 Files API 转存）
 python3 scripts/generate_video.py start "<需求说明>" --url "https://example.com/facts.pdf"
 ```
-**材料格式约定**：
+**材料格式与防重复解析约定**：
+- **禁止本地重复解析附件**：当用户提供本地 PDF、图片或视频并直接要求制作视频时，**直接透传用户的需求说明 + `--file <路径>`** 给 `start` / `reply`，**不要**先在本地调用 `pdftotext`、Python 或图片/视频读取工具抽取全文或改写长摘要——知识视频 Agent 服务端具备完整的多模态图文解析与逐页事实核验能力，本地重复解析会浪费时间/上下文，还可能漏掉 PDF 内嵌图表信息。
+- **仅以下例外情况才在本地读取文件**：① 用户明确要求先审阅/筛选章节、共创大纲确认后再做视频；② 用户提供 `.docx` / `.pptx` 需要先协助导出为 PDF；③ 用户提供 `.txt` / `.md` 纯文本需要读取正文写入需求文本。
 - 支持 **PDF**（`document`）、**图片**（JPG/JPEG/PNG/GIF/WEBP/BMP/TIFF/ICO/ICNS/SGI/JP2/HEIC/HEIF）、**视频**（MP4/AVI/MOV，可用 `--video-fps 0.2~5` 指定抽帧率），单条消息最多 19 个附件（总计 ≤ 20 内容块）。
-- **Word / PPT 不支持直接上传**：若用户提供 `.docx` / `.pptx`，提醒（或先协助）导出为 PDF 再用 `--file` 提交；纯文本（`.txt` / `.md`）正文直接写入需求文本即可。
-- 传入参考图/参考视频时，务必在需求文本里写明其用途（例如「作为开场画面风格参考」「保留 PDF 中的关键数据与结论」）。
+- 传入参考图/参考视频时，把用户提到的用途（如「作为开场画面风格参考」「以附件 PDF 为唯一事实来源」）如实写入需求文本即可。
 - 如需单独预上传或查文件状态，可用 `python3 scripts/generate_video.py upload <本地路径 | --url ... | --file-id ...>`。
 记住返回的 `session_id`（脚本也会自动保存在 `.kv_state*.json` 的 `latest_session_id` 中）。
 
