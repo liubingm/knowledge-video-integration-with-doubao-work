@@ -17,7 +17,6 @@
 
 ```text
 knowledge-video-integration-with-doubao-work/
-├── generate_video.py                                    # 仓库根目录兼容入口（转发至 Skill 内置脚本，100% 兼容原有命令）
 ├── .github/
 │   └── workflows/
 │       └── release-skill.yml                            # 推送 v* 标签时自动构建并发布纯 Skill 包到 GitHub Releases
@@ -26,7 +25,7 @@ knowledge-video-integration-with-doubao-work/
 │   └── skills/
 │       └── knowledge-video/                             # 标准自包含 Agent Skill 目录（Release 纯 Skill 包内容）
 │           ├── SKILL.md                                 # 豆包工作 / Codex / Antigravity 通用多轮协作与升级协议
-│           ├── .env.example                             # 便携安装用环境变量模板
+│           ├── .env.example                             # 环境变量模板（复制为 .env 后填入真实 API Key）
 │           └── scripts/
 │               ├── generate_video.py                    # 唯一 CLI 入口（check / start / reply / status / list / version / upgrade）
 │               └── kv/                                  # 按业务领域拆分的纯标准库模块包
@@ -37,7 +36,6 @@ knowledge-video-integration-with-doubao-work/
 │                   ├── preflight.py                     # check 自检、start 自动门禁与用户结论生成
 │                   ├── poller.py                        # 自适应轮询、签名 URL 去重、成片与预览图下载
 │                   └── updater.py                       # upgrade 自升级引擎（整目录同步 scripts/ + 失败回滚）
-├── .env.example                                         # 仓库根目录环境变量模板（复制为 .env 后填入真实 API Key）
 ├── .gitignore                                           # 忽略 .env、.kv_state*.json、outputs/ 等本地敏感与生成文件
 └── README.md                                            # 项目说明与安装使用指南
 ```
@@ -96,7 +94,7 @@ python3 --version
 ```bash
 git clone https://github.com/liubingm/knowledge-video-integration-with-doubao-work.git
 cd knowledge-video-integration-with-doubao-work
-cp .env.example .env
+cp .agents/skills/knowledge-video/.env.example .env
 ```
 
 编辑 `.env`，填入你的真实 API Key：
@@ -118,10 +116,10 @@ BYTEPLUS_ARK_BASE_URL=https://ark.ap-southeast.bytepluses.com/api/v3
 
 ```bash
 # 自检火山方舟（Key 配置、knowledge-video 场景权限、Key 对 3 个必需模型的访问权限，零费用）
-python3 generate_video.py check
+python3 .agents/skills/knowledge-video/scripts/generate_video.py check
 
 # 自检 BytePlus ModelArk（Key 配置、场景权限、Key 对 2 个必需模型的访问权限）
-python3 generate_video.py check --provider byteplus
+python3 .agents/skills/knowledge-video/scripts/generate_video.py check --provider byteplus
 ```
 
 返回 `"ok": true, "status": "ready"` 即表示环境就绪（即便跳过手动 `check`，首次执行 `start` 时也会自动触发一次自检门禁）。
@@ -144,20 +142,23 @@ python3 generate_video.py check --provider byteplus
 ### 第四步：也可以直接在终端手动使用 CLI
 
 ```bash
+# 以下示例在仓库根目录执行（若在独立 Skill 目录执行，路径简写为 scripts/generate_video.py）
+CLI=.agents/skills/knowledge-video/scripts/generate_video.py
+
 # 1. 发起新视频制作（默认走火山方舟；加 --provider byteplus 切换为 BytePlus）
-python3 generate_video.py start "做一条约 60 秒的中文科普视频，用生活中的例子讲清楚什么是缓存。"
-python3 generate_video.py start "Make a 60-second English explainer about how caching works." --provider byteplus
+python3 "$CLI" start "做一条约 60 秒的中文科普视频，用生活中的例子讲清楚什么是缓存。"
+python3 "$CLI" start "Make a 60-second English explainer about how caching works." --provider byteplus
 
 # 2. 查看进度（默认自适应等待；加 --wait 0 表示立即查一次当前快照）
-python3 generate_video.py status --wait 0
-python3 generate_video.py status --provider byteplus --wait 0
+python3 "$CLI" status --wait 0
+python3 "$CLI" status --provider byteplus --wait 0
 
 # 3. 回复风格选择、补充说明或成片修改意见（自动复用最近会话，也可用 --session-id 指定）
-python3 generate_video.py reply "选择 B 风格，旁白节奏稍微轻快一点。"
+python3 "$CLI" reply "选择 B 风格，旁白节奏稍微轻快一点。"
 
 # 4. 查看本地会话历史与已下载成片
-python3 generate_video.py list
-python3 generate_video.py list --provider byteplus
+python3 "$CLI" list
+python3 "$CLI" list --provider byteplus
 ```
 
 ---
@@ -172,6 +173,12 @@ python3 generate_video.py list --provider byteplus
 ---
 
 ## 版本记录
+
+### v0.4.1（精简仓库根目录，仅保留标准工程文件）
+
+**版本更新说明**：
+- 移除仓库根目录的历史兼容转发脚本 `generate_video.py` 与重复的 `.env.example`，根目录仅保留标准的 GitHub 工程文件（`README.md`、`.gitignore`、`.github/workflows/release-skill.yml`、`tests/`）与 `.agents/skills/knowledge-video/`。
+- 优化 `kv/config.py` 的运行目录识别：在整仓模式下无需根目录转发脚本，通过 `.env` 或 `.git` 自动复用仓库根目录的配置与输出目录。
 
 ### v0.4.0（模块化拆分 `scripts/kv/` + `upgrade` 自升级 + GitHub Release 纯 Skill 包）
 
@@ -219,7 +226,7 @@ python3 scripts/generate_video.py upgrade --from-zip /path/to/knowledge-video-sk
 ### 场景 2：整仓使用（Git 克隆目录）
 ```bash
 git pull
-python3 generate_video.py check
+python3 .agents/skills/knowledge-video/scripts/generate_video.py check
 ```
 本地 `.env`、`.kv_state*.json` 和 `outputs/` 已被 `.gitignore` 忽略，升级不会覆盖你的 API Key 和历史会话。
 

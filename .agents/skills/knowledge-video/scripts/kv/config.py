@@ -64,9 +64,9 @@ ADAPTIVE_SCHEDULE: List[Tuple[int, int]] = [
 def resolve_app_dir() -> Path:
     """
     自动解析运行目录（用于定位 .env、.kv_state*.json 与 outputs/）：
-    1. 若显式设置 KV_APP_DIR（如仓库根目录入口脚本注入），优先使用；
+    1. 若显式设置 KV_APP_DIR，优先使用；
     2. 若 Skill 目录内已有 .env（独立/全局 Skill 安装模式），使用 Skill 目录；
-    3. 若当前位于整仓 .agents/skills/<name>/ 下且仓库根存在入口或 .env，使用仓库根目录；
+    3. 若当前位于整仓 .agents/skills/<name>/ 下且仓库根存在 .env 或 .git，使用仓库根目录；
     4. 否则默认使用 Skill 目录（便携自包含模式）。
     """
     env_dir = os.environ.get("KV_APP_DIR", "").strip()
@@ -80,7 +80,7 @@ def resolve_app_dir() -> Path:
         and len(SKILL_DIR.parents) >= 3
     ):
         repo_root = SKILL_DIR.parents[2]
-        if (repo_root / ".env").is_file() or (repo_root / "generate_video.py").is_file():
+        if (repo_root / ".env").is_file() or (repo_root / ".git").exists():
             return repo_root
     return SKILL_DIR
 

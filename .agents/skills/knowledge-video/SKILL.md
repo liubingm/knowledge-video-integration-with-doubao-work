@@ -11,9 +11,9 @@ description: >-
 
 ## 运行约定
 
-- **脚本路径（自包含）**：本 Skill 目录下的 `scripts/generate_video.py`（若在完整仓库根目录运行，也可直接执行根目录兼容入口 `generate_video.py`）。
+- **脚本路径（自包含）**：本 Skill 目录下的 `scripts/generate_video.py`。
   - 在独立/全局安装模式（如 `/Users/<user>/DoubaoWork/skills/knowledge-video/`）下，脚本自动以本 Skill 目录为基准读取 `.env`、`.kv_state*.json` 和 `outputs/`；
-  - 在完整仓库模式下，脚本自动复用仓库根目录的 `.env`、`.kv_state*.json` 和 `outputs/`。
+  - 在完整仓库模式下（`.agents/skills/knowledge-video/`），脚本自动复用仓库根目录的 `.env`、`.kv_state*.json` 和 `outputs/`。
 - **服务商选择（`--provider`）**：
   - 默认 `volcengine`（或跟随 `.env` 中的 `KV_PROVIDER`），访问 `https://ark.cn-beijing.volces.com/api/v3`，状态与成片存于 `.kv_state.json`、`outputs/`。
   - 当用户明确要求使用 BytePlus / 海外版时，在所有命令（`check` / `start` / `status` / `reply` / `list`）上传递 `--provider byteplus`，访问 `https://ark.ap-southeast.bytepluses.com/api/v3`，状态与成片自动隔离到 `.kv_state.byteplus.json`、`outputs/byteplus/`。
